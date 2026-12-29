@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, t3code/no-global-process-runtime -- Pi runs this extension in its own Node process without Effect.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, effecttsgo/global-timers, t3code/no-global-process-runtime -- Pi runs this extension in its own Node process without Effect.
 import {
   stripFrontmatter,
   type AgentToolResult,
@@ -333,66 +333,187 @@ function createMcpClient(endpoint: string, token: string) {
 }
 
 function bridgeSubagents(pi: ExtensionAPI) {
+  type Reply = {
+    success?: unknown;
+    data?: {
+      version?: unknown;
+      features?: unknown;
+      agent?: Record<string, unknown>;
+      settled?: unknown;
+    };
+  };
+  const rpc = (method: string, agentId: string, timeoutMs: number) =>
+    new Promise<Reply | undefined>((resolve) => {
+      const requestId = NodeCrypto.randomUUID();
+      const channel = `subagents:rpc:${method}`;
+      const finish = (reply?: Reply) => {
+        clearTimeout(timer);
+        off();
+        resolve(reply);
+      };
+      const off = pi.events.on(`${channel}:reply:${requestId}`, (raw) => finish(raw as Reply));
+      const timer = setTimeout(finish, timeoutMs);
+      pi.events.emit(channel, { requestId, agentId });
+    });
+  const isTopLevel = (agent: Record<string, unknown> | undefined, id: string) =>
+    agent?.id === id && agent.parentAgentId === undefined && agent.workflowId === undefined;
+
+  const stopChecks = new Set<{ agentId: string; stale: boolean }>();
+  const pendingResumes = new Map<string, string>();
+  const invalidateStopCheck = (agentId: string) => {
+    for (const check of stopChecks) {
+      if (check.agentId === agentId) check.stale = true;
+    }
+  };
   let unsubscribe: (() => void)[] = [];
+  let binding:
+    | {
+        id: string;
+        features: string[];
+        publish: (event: Record<string, unknown>) => void;
+        publishAgent: (kind: string, agent: Record<string, unknown>) => void;
+      }
+    | undefined;
   const disconnect = () => {
+    binding = undefined;
+    pendingResumes.clear();
     for (const off of unsubscribe) off();
     unsubscribe = [];
   };
+
+  pi.registerCommand(piMcpConfig.SUBAGENT_STOP_COMMAND, {
+    description: "Stop one Pi subagent for T3 Code",
+    handler: async (args) => {
+      const [bridgeId, requestId, encodedId, requestedAt, expectedStart] = args.split(" ");
+      const current = binding;
+      if (!current || current.id !== bridgeId || !requestId || !encodedId) return;
+      const respond = (outcome: string) => current.publish({ kind: "stop", requestId, outcome });
+      let check: { agentId: string; stale: boolean } | undefined;
+      try {
+        if (!current.features.includes("get") || !current.features.includes("stop-settles")) {
+          respond("failed");
+          return;
+        }
+        const agentId = decodeURIComponent(encodedId);
+        const requested = Number(requestedAt);
+        check = { agentId, stale: [...pendingResumes.values()].includes(agentId) };
+        stopChecks.add(check);
+        const read = await rpc("get", agentId, 1_000);
+        if (binding !== current) return;
+        const agent = read?.data?.agent;
+        if (!Number.isFinite(requested) || !isTopLevel(agent, agentId) || agent?.saved === true) {
+          respond("failed");
+          return;
+        }
+        const startedAt = agent?.startedAt;
+        if (
+          check.stale ||
+          typeof startedAt !== "number" ||
+          startedAt > requested ||
+          (expectedStart !== "-" && startedAt !== Number(expectedStart)) ||
+          (agent?.status !== "running" && agent?.status !== "queued" && agent?.settling !== true)
+        ) {
+          respond("stale");
+          return;
+        }
+        const stopped = await rpc("stop", agentId, 6_000);
+        if (binding !== current) return;
+        respond(
+          stopped?.success !== true
+            ? "failed"
+            : stopped.data?.settled === true
+              ? "settled"
+              : "unsettled",
+        );
+      } catch {
+        if (binding === current) respond("failed");
+      } finally {
+        if (check !== undefined) stopChecks.delete(check);
+      }
+    },
+  });
+
+  // The public Stop RPC takes an ID only. Invalidate its read if a resume races the lookup.
+  pi.on("tool_call", (event) => {
+    if (!binding || event.toolName !== "Agent") return;
+    const resume = (event.input as { resume?: unknown }).resume;
+    if (typeof resume !== "string") return;
+    pendingResumes.set(event.toolCallId, resume);
+    invalidateStopCheck(resume);
+  });
+
+  // Inline resume returns through the tool without a terminal lifecycle event.
+  pi.on("tool_result", async (event) => {
+    pendingResumes.delete(event.toolCallId);
+    const current = binding;
+    if (!current?.features.includes("get") || event.toolName !== "Agent") return;
+    const input = event.input as { resume?: unknown };
+    const details = event.details as { agentId?: unknown; status?: unknown } | undefined;
+    const id = details?.agentId;
+    if (typeof id !== "string" || input.resume !== id || details?.status === "background") return;
+    const reply = await rpc("get", id, 1_000);
+    const agent = reply?.data?.agent;
+    if (binding === current && agent && isTopLevel(agent, id) && agent.status === details?.status) {
+      current.publishAgent("completed", agent);
+    }
+  });
 
   pi.on("session_start", (_event, ctx) => {
     disconnect();
     const publish = (event: Record<string, unknown>) => {
       ctx.ui.setStatus(piMcpConfig.SUBAGENTS_STATUS, JSON.stringify(event));
     };
+    const publishAgent = (kind: string, agent: Record<string, unknown>) => {
+      if (
+        typeof agent.id !== "string" ||
+        typeof agent.type !== "string" ||
+        typeof agent.description !== "string" ||
+        typeof agent.status !== "string" ||
+        typeof agent.startedAt !== "number" ||
+        !isTopLevel(agent, agent.id)
+      )
+        return;
+      publish({
+        kind,
+        id: agent.id,
+        type: agent.type,
+        status: kind === "completed" && agent.status === "steered" ? "completed" : agent.status,
+        description: agent.description.slice(0, 4_000),
+        startedAt: agent.startedAt,
+        completedAt: typeof agent.completedAt === "number" ? agent.completedAt : undefined,
+        result: typeof agent.result === "string" ? agent.result.slice(0, 10_000) : undefined,
+        error: typeof agent.error === "string" ? agent.error.slice(0, 10_000) : undefined,
+        sessionFile: typeof agent.sessionFile === "string" ? agent.sessionFile : undefined,
+        parentSessionFile: ctx.sessionManager.getSessionFile(),
+      });
+    };
     const pingChannel = "subagents:rpc:ping";
     const requestId = NodeCrypto.randomUUID();
-    let ready = false;
     const ping = () => {
-      if (!ready) pi.events.emit(pingChannel, { requestId });
+      if (!binding) pi.events.emit(pingChannel, { requestId });
     };
     unsubscribe.push(
       pi.events.on(`${pingChannel}:reply:${requestId}`, (raw) => {
-        const reply = raw as {
-          success?: unknown;
-          data?: { version?: unknown; features?: unknown };
-        };
-        if (ready || reply?.success !== true || typeof reply.data?.version !== "number") return;
+        const reply = raw as Reply;
+        if (binding || reply?.success !== true || reply.data?.version !== 2) return;
         const features = Array.isArray(reply.data.features)
           ? reply.data.features.filter((feature) => typeof feature === "string")
           : [];
-        ready = true;
-        publish({ kind: "ready", version: reply.data.version, features });
+        binding = { id: requestId, features, publish, publishAgent };
+        publish({ kind: "ready", version: reply.data.version, features, bridgeId: requestId });
       }),
       pi.events.on("subagents:ready", ping),
     );
     for (const kind of ["created", "started", "completed", "failed"] as const) {
       unsubscribe.push(
         pi.events.on(`subagents:${kind}`, (raw) => {
-          if (!ready || typeof raw !== "object" || raw === null) return;
-          const agent = raw as Record<string, unknown>;
-          if (
-            typeof agent.id !== "string" ||
-            typeof agent.type !== "string" ||
-            typeof agent.description !== "string" ||
-            typeof agent.status !== "string" ||
-            typeof agent.startedAt !== "number"
-          )
-            return;
-          publish({
-            kind,
-            id: agent.id,
-            type: agent.type,
-            status: agent.status,
-            description: agent.description.slice(0, 4_000),
-            startedAt: agent.startedAt,
-            completedAt: typeof agent.completedAt === "number" ? agent.completedAt : undefined,
-            result: typeof agent.result === "string" ? agent.result.slice(0, 10_000) : undefined,
-            error: typeof agent.error === "string" ? agent.error.slice(0, 10_000) : undefined,
-            sessionFile: typeof agent.sessionFile === "string" ? agent.sessionFile : undefined,
-            parentAgentId:
-              typeof agent.parentAgentId === "string" ? agent.parentAgentId : undefined,
-            workflowId: typeof agent.workflowId === "string" ? agent.workflowId : undefined,
-          });
+          if (binding?.id === requestId && typeof raw === "object" && raw !== null) {
+            const agent = raw as Record<string, unknown>;
+            if (kind === "started" && typeof agent.id === "string" && isTopLevel(agent, agent.id)) {
+              invalidateStopCheck(agent.id);
+            }
+            publishAgent(kind, agent);
+          }
         }),
       );
     }

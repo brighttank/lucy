@@ -1223,6 +1223,8 @@ export const OrchestrationV2Subagent = Schema.Struct({
   /** The remote run that answered this task, even if other sends joined that run. */
   remoteResultRunId: Schema.optional(RunId),
   nativeTaskRef: Schema.NullOr(OrchestrationV2ProviderRef),
+  /** The owning provider session discovered individual Stop support for this child. */
+  canStopNatively: Schema.optionalKey(Schema.Literal(true)),
   prompt: Schema.String,
   title: Schema.NullOr(Schema.String),
   model: Schema.NullOr(Schema.String),
@@ -1271,10 +1273,13 @@ const NATIVE_SUBAGENT_STOP_DRIVERS: ReadonlySet<string> = new Set(["claudeAgent"
 
 /** Whether the agent that started this subagent can stop it alone, leaving its own turn running. */
 export const canStopNativeSubagent = (
-  subagent: Pick<OrchestrationV2Subagent, "origin" | "driver" | "runId" | "nativeTaskRef">,
+  subagent: Pick<
+    OrchestrationV2Subagent,
+    "origin" | "driver" | "runId" | "nativeTaskRef" | "canStopNatively"
+  >,
 ) =>
   subagent.origin === "provider_native" &&
-  NATIVE_SUBAGENT_STOP_DRIVERS.has(subagent.driver) &&
+  (NATIVE_SUBAGENT_STOP_DRIVERS.has(subagent.driver) || subagent.canStopNatively === true) &&
   subagent.runId !== null &&
   subagent.nativeTaskRef?.strength === "strong" &&
   subagent.nativeTaskRef.nativeId !== null;

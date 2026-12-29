@@ -240,6 +240,7 @@ export function resolveSubagentStopTarget(
     | "driver"
     | "runId"
     | "nativeTaskRef"
+    | "canStopNatively"
     | "workflow"
   >,
 ) {

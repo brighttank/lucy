@@ -115,6 +115,7 @@ import {
   PI_T3_INLINE_CONTEXT_COMMAND,
   PI_T3_PREPARED_COMPACTION_COMMAND,
   PI_T3_SERVICE_TIER_COMMAND,
+  PI_T3_SUBAGENT_STOP_COMMAND,
   PI_T3_SUBAGENTS_STATUS,
   T3_PI_SUBAGENTS_BRIDGE_ENV,
 } from "./mcpExtensionSource.ts";
@@ -326,7 +327,14 @@ interface BridgedPiSubagent {
   readonly prompt: string;
   readonly title: string;
   readonly startedAt: DateTime.Utc;
+  readonly nativeStartedAt: number | undefined;
   readonly status: OrchestrationV2Subagent["status"];
+}
+
+interface PiChildMessage {
+  readonly entryId: string;
+  readonly message: unknown;
+  readonly time: DateTime.Utc;
 }
 
 const bridgedSubagentStatus = (nativeStatus: string | undefined) => {
@@ -688,6 +696,9 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       const openSubagentTasks = new Map<string, Map<string, OpenPiSubagentTask>>();
       const bridgedSubagents = new Map<string, BridgedPiSubagent>();
       const unassignedSubagentUpdates = new Map<string, unknown>();
+      const pendingSubagentStops = new Map<string, Deferred.Deferred<string>>();
+      let subagentStopBridgeId: string | undefined;
+      let nextSubagentStop = 0;
       const hasOutlivedOpenTools = (providerThreadId?: OrchestrationV2ProviderThread["id"]) => {
         const currentTurn = threadState?.activeTurn ?? null;
         for (const toolTurn of openTools.values()) {
@@ -872,6 +883,11 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
 
       const resetSubagentsBridge = Effect.fnUntraced(function* () {
         unassignedSubagentUpdates.clear();
+        subagentStopBridgeId = undefined;
+        for (const reply of pendingSubagentStops.values()) {
+          yield* Deferred.succeed(reply, "failed");
+        }
+        pendingSubagentStops.clear();
         if (sessionEntity.capabilities?.subagents.exposesSubagentThreadIds !== true) return;
         sessionEntity = { ...sessionEntity, capabilities: PiProviderCapabilities };
         yield* updateProviderSession(sessionEntity.status);
@@ -1875,6 +1891,9 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             providerThreadId: turn.turnInput.providerThread.id,
             childThreadId: bridge?.childThreadId ?? null,
             nativeTaskRef: providerRef(bridge?.agentId ?? nativeTaskId),
+            ...(bridge !== undefined && subagentStopBridgeId !== undefined
+              ? { canStopNatively: true }
+              : {}),
             prompt: task.task,
             title: task.agent,
             model: task.model,
@@ -1918,6 +1937,76 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         [...piAsyncRuns.values(), ...bridgedSubagents.values()].some(
           (subagent) => subagent.turn === turn,
         );
+
+      const readBridgedSubagentTranscript = Effect.fn("PiAdapter.readBridgedSubagentTranscript")(
+        function* (snapshot: unknown): Effect.fn.Return<PiChildMessage[], never> {
+          const file = recordString(snapshot, "sessionFile");
+          const parentFile = recordString(snapshot, "parentSessionFile");
+          const from = recordNumber(snapshot, "startedAt");
+          const to = recordNumber(snapshot, "completedAt");
+          if (
+            file === undefined ||
+            parentFile === undefined ||
+            !path.isAbsolute(file) ||
+            file === parentFile ||
+            path.extname(file) !== ".jsonl" ||
+            from === undefined ||
+            to === undefined
+          )
+            return [];
+          const entries = new Map<string, { parentId: string | null; message?: PiChildMessage }>();
+          let leaf: string | null = null;
+          let header = false;
+          const read = Effect.gen(function* () {
+            const stat = yield* fileSystem.stat(file);
+            if (stat.type !== "File" || stat.size > 32n * 1024n * 1024n) return [];
+            yield* fileSystem.stream(file, { bytesToRead: stat.size }).pipe(
+              Stream.decodeText(),
+              Stream.splitLines,
+              Stream.runForEach((line) =>
+                Effect.sync(() => {
+                  const raw = Option.getOrUndefined(decodeSessionLine(line));
+                  if (recordString(raw, "type") === "session") {
+                    header = recordString(raw, "parentSession") === parentFile;
+                    return;
+                  }
+                  if (!header) return;
+                  const entry = readPiSessionEntry(raw);
+                  if (entry === null) return;
+                  const [entryId, { parentId, timestamp }] = entry;
+                  if (timestamp === null || timestamp > to) return;
+                  const message = timestamp >= from ? recordField(raw, "message") : undefined;
+                  entries.set(entryId, {
+                    parentId,
+                    ...(message === undefined
+                      ? {}
+                      : {
+                          message: { entryId, message, time: DateTime.makeUnsafe(timestamp) },
+                        }),
+                  });
+                  leaf = entryId;
+                }),
+              ),
+            );
+            // Follow Pi's branch at the end of this run. A later resume can already be on disk.
+            const branch: PiChildMessage[] = [];
+            let current: string | null = leaf;
+            while (current !== null) {
+              const entry = entries.get(current);
+              if (entry === undefined) break;
+              entries.delete(current);
+              if (entry.message !== undefined) branch.push(entry.message);
+              current = entry.parentId;
+            }
+            branch.reverse();
+            const firstUser = branch.findIndex(
+              ({ message }) => recordString(message, "role") === "user",
+            );
+            return firstUser < 0 ? [] : branch.slice(firstUser);
+          });
+          return yield* read.pipe(Effect.orElseSucceed(() => []));
+        },
+      );
 
       const projectBridgedSubagent = Effect.fnUntraced(function* (
         id: string,
@@ -1995,7 +2084,13 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         }
         if (!finished) {
           const firstPending = !hasSubagentWork(turn);
-          bridgedSubagents.set(id, { ...owner, title, startedAt, status });
+          bridgedSubagents.set(id, {
+            ...owner,
+            title,
+            startedAt,
+            nativeStartedAt: nativeStart,
+            status,
+          });
           if (firstPending) {
             yield* emit({
               type: "background_work.updated",
@@ -2048,12 +2143,15 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             completedAt: finished ? now : null,
           },
         });
-        for (const [role, body] of [
-          ["user", previous === undefined ? prompt : ""],
-          ["assistant", finished ? result : null],
-        ] as const) {
-          if (!body?.trim()) continue;
-          const nativeItemId = `${nativeTaskId}:${role}`;
+        const emitMessage = Effect.fnUntraced(function* (
+          role: "user" | "assistant",
+          body: string,
+          key: string,
+          ordinal: number,
+          time: DateTime.Utc,
+        ) {
+          if (!body.trim()) return;
+          const nativeItemId = `${nativeTaskId}:${key}`;
           const artifacts = makeSubagentConversationArtifacts({
             messageId: idAllocator.derive.messageFromProviderItem({ driver, nativeItemId }),
             senderThreadId: turn.turnInput.threadId,
@@ -2065,24 +2163,160 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             nativeItemRef: providerRef(nativeItemId),
             role,
             text: body,
-            ordinal: role === "user" ? 100 : 101,
-            now: role === "user" ? startedAt : now,
+            ordinal,
+            now: time,
           });
           yield* emit({ type: "message.updated", driver, message: artifacts.message });
           yield* emit({ type: "turn_item.updated", driver, turnItem: artifacts.turnItem });
+        });
+        if (previous === undefined) yield* emitMessage("user", prompt, "user", 100, startedAt);
+        if (finished) {
+          const transcript = yield* readBridgedSubagentTranscript(snapshot);
+          const toolResults = new Map<string, PiChildMessage>();
+          for (const entry of transcript) {
+            const toolId = recordString(entry.message, "toolCallId");
+            if (toolId !== undefined && recordString(entry.message, "role") === "toolResult") {
+              toolResults.set(toolId, entry);
+            }
+          }
+          const lastAssistant = transcript.findLast(
+            ({ message }) =>
+              recordString(message, "role") === "assistant" &&
+              contentText(recordField(message, "content")).trim() !== "",
+          );
+          let ordinal = 101;
+          let projectedReply = false;
+          for (const entry of transcript) {
+            const { message, time, entryId } = entry;
+            const role = recordString(message, "role");
+            const content = recordField(message, "content");
+            if (role === "user" && (entry !== transcript[0] || !prompt.trim())) {
+              yield* emitMessage(
+                role,
+                contentText(content),
+                entry === transcript[0] ? "user" : entryId,
+                entry === transcript[0] ? 100 : ordinal++,
+                time,
+              );
+            }
+            if (role !== "assistant") continue;
+            const childItem = (key: string) => {
+              const nativeItemId = `${nativeTaskId}:${entryId}:${key}`;
+              return {
+                id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+                threadId: childThreadId,
+                runId: null,
+                nodeId: childRootNodeId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: providerRef(nativeItemId),
+                parentItemId: null,
+                ordinal: ordinal++,
+                startedAt: time,
+              };
+            };
+            const reasoning = Array.isArray(content)
+              ? content
+                  .flatMap((block) =>
+                    recordString(block, "type") === "thinking"
+                      ? [recordString(block, "thinking") ?? ""]
+                      : [],
+                  )
+                  .join("\n")
+              : "";
+            if (reasoning.trim()) {
+              yield* emit({
+                type: "turn_item.updated",
+                driver,
+                turnItem: {
+                  ...childItem("reasoning"),
+                  type: "reasoning",
+                  text: reasoning,
+                  streaming: false,
+                  status: "completed",
+                  title: null,
+                  completedAt: time,
+                  updatedAt: time,
+                },
+              });
+            }
+            const text = contentText(content);
+            const isReply =
+              entry === lastAssistant &&
+              result?.trim() &&
+              (text.trim() === result.trim() ||
+                (result.length === 10_000 && text.startsWith(result)));
+            if (isReply) projectedReply = true;
+            if (text.trim())
+              yield* emitMessage(role, text, isReply ? "assistant" : entryId, ordinal++, time);
+            if (!Array.isArray(content)) continue;
+            for (const [index, block] of content.entries()) {
+              const type = recordString(block, "type");
+              const toolName = recordString(block, "name");
+              const toolId = recordString(block, "id");
+              if (type !== "toolCall" || toolId === undefined || toolName === undefined) continue;
+              const toolResult = toolResults.get(toolId);
+              yield* emit({
+                type: "turn_item.updated",
+                driver,
+                turnItem: {
+                  ...childItem(`tool:${index}`),
+                  updatedAt: toolResult?.time ?? now,
+                  completedAt: toolResult?.time ?? now,
+                  status:
+                    toolResult === undefined
+                      ? status === "completed"
+                        ? "failed"
+                        : status
+                      : recordField(toolResult.message, "isError") === true
+                        ? "failed"
+                        : "completed",
+                  type: "dynamic_tool",
+                  title: toolName,
+                  toolName,
+                  input: recordField(block, "arguments") ?? {},
+                  ...(toolResult === undefined
+                    ? {}
+                    : { output: piToolOutput(toolResult.message, toolName) }),
+                },
+              });
+            }
+          }
+          if (!projectedReply && result !== null) {
+            yield* emitMessage("assistant", result, "assistant", ordinal, now);
+          }
         }
         if (finished && bridgedSubagents.delete(id)) yield* settleSubagentWork(turn);
       });
 
       const handleBridgedSubagent = Effect.fnUntraced(function* (snapshot: unknown) {
         const kind = recordString(snapshot, "kind");
+        if (kind === "stop") {
+          const requestId = recordString(snapshot, "requestId");
+          const outcome = recordString(snapshot, "outcome");
+          const reply = requestId === undefined ? undefined : pendingSubagentStops.get(requestId);
+          if (reply !== undefined && outcome !== undefined) yield* Deferred.succeed(reply, outcome);
+          return;
+        }
         if (kind === "ready" && recordNumber(snapshot, "version") === 2) {
           if (sessionEntity.capabilities?.subagents.exposesSubagentThreadIds === true) return;
+          const features = recordField(snapshot, "features");
+          if (
+            Array.isArray(features) &&
+            features.includes("get") &&
+            features.includes("stop-settles")
+          ) {
+            subagentStopBridgeId = recordString(snapshot, "bridgeId");
+          }
           sessionEntity = {
             ...sessionEntity,
             capabilities: {
               ...PiProviderCapabilities,
-              subagents: { ...PiProviderCapabilities.subagents, exposesSubagentThreadIds: true },
+              subagents: {
+                ...PiProviderCapabilities.subagents,
+                exposesSubagentThreadIds: true,
+                canCloseSubagents: subagentStopBridgeId !== undefined,
+              },
             },
           };
           yield* updateProviderSession(sessionEntity.status);
@@ -4587,6 +4821,74 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         return { message, images };
       });
 
+      const stopSubagent: NonNullable<
+        ProviderAdapter.ProviderAdapterSessionRuntime["stopSubagent"]
+      > = Effect.fn("PiAdapter.stopSubagent")(
+        function* ({ providerThread, nativeTaskId, requestedAt }) {
+          const owner = bridgedSubagents.get(nativeTaskId);
+          if (
+            providerThread.providerSessionId !== input.providerSessionId ||
+            providerThread.providerInstanceId !== options.instanceId ||
+            providerThread.driver !== driver ||
+            providerThread.id !== threadState?.providerThread.id ||
+            (owner !== undefined && providerThread.id !== owner.turn.turnInput.providerThread.id)
+          ) {
+            return yield* protocolError("Pi subagent belongs to a different provider session");
+          }
+          if (owner === undefined) return;
+          const requested = requestedAt ?? (yield* DateTime.now);
+          if (DateTime.isLessThan(requested, owner.startedAt)) return;
+          const bridgeId = subagentStopBridgeId;
+          if (bridgeId === undefined) {
+            return yield* protocolError(
+              "The installed Pi subagents extension cannot stop this child",
+            );
+          }
+          const requestId = `${bridgeId}-${++nextSubagentStop}`;
+          const reply = yield* Deferred.make<string>();
+          pendingSubagentStops.set(requestId, reply);
+          // For a queued child Pi may replace startedAt when it takes a slot.
+          const expectedStart = owner.status === "running" ? (owner.nativeStartedAt ?? "-") : "-";
+          const message = `/${PI_T3_SUBAGENT_STOP_COMMAND} ${bridgeId} ${requestId} ${encodeURIComponent(nativeTaskId)} ${DateTime.toEpochMillis(requested)} ${expectedStart}`;
+          const outcome = yield* Effect.gen(function* () {
+            const response = yield* request({ type: "prompt", message }, 9_000);
+            const disposition = recordString(response, "disposition");
+            if (disposition !== undefined && disposition !== "handled") return "failed";
+            return yield* Deferred.await(reply).pipe(
+              Effect.timeoutOrElse({
+                duration: Duration.seconds(1),
+                orElse: () => Effect.succeed("failed"),
+              }),
+            );
+          }).pipe(Effect.ensuring(Effect.sync(() => pendingSubagentStops.delete(requestId))));
+          if (outcome === "stale") return;
+          if (outcome !== "settled") {
+            return yield* protocolError(
+              outcome === "unsettled"
+                ? "Pi did not confirm that the subagent has stopped"
+                : "Pi did not accept the subagent Stop request",
+            );
+          }
+          // Queued children stopped before startup send no terminal lifecycle event.
+          yield* sessionEventPermit.withPermits(1)(
+            Effect.gen(function* () {
+              const current = bridgedSubagents.get(nativeTaskId);
+              if (current?.toolCallId === owner.toolCallId) {
+                yield* projectBridgedSubagent(nativeTaskId, { status: "stopped" }, current);
+              }
+            }),
+          );
+        },
+        (effect) =>
+          effect.pipe(
+            Effect.mapError((cause) =>
+              Predicate.isTagged(cause, "ProviderAdapterProtocolError")
+                ? cause
+                : protocolError("Could not stop Pi subagent", cause),
+            ),
+          ),
+      );
+
       const runtime: ProviderAdapter.ProviderAdapterSessionRuntime = {
         instanceId: options.instanceId,
         driver,
@@ -4598,6 +4900,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         idleTimeoutMs: PI_IDLE_CACHE_WARMING_MS,
         events: Stream.fromQueue(events),
         backgroundTasksEndWithProcess: true,
+        ...(options.subagentsBridge === true ? { stopSubagent } : {}),
         // An async pi-subagents run or outlived open tool dies with the Pi process, so the session stays loaded.
         hasPendingBackgroundWork: Effect.sync(
           () =>

@@ -653,6 +653,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
           threadId: subagent.threadId,
           runId: subagent.runId,
           nativeTaskRef: subagent.nativeTaskRef,
+          ...(subagent.canStopNatively === true ? { canStopNatively: true as const } : {}),
           nativeStatus: subagent.status,
           parked: subagent.status === "idle" && subagent.parked === true,
           driver: subagent.driver,

@@ -339,6 +339,16 @@ describe("resolveSubagentStopTarget", () => {
     });
   });
 
+  it("offers Pi Extended Stop only when the owning session advertised it", () => {
+    const driver = ProviderDriverKind.make("piExtended");
+    const pi = { ...native, driver, nativeTaskRef: { ...native.nativeTaskRef, driver } };
+    expect(resolveSubagentStopTarget(pi)).toBeNull();
+    expect(resolveSubagentStopTarget({ ...pi, canStopNatively: true })).toEqual({
+      kind: "subagent",
+      input: { threadId: pi.threadId, subagentId: pi.id },
+    });
+  });
+
   it("hides native Stop when the task cannot be identified or stopped", () => {
     expect(resolveSubagentStopTarget({ ...native, nativeTaskRef: null })).toBeNull();
     expect(

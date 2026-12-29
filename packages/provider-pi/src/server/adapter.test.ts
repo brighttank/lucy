@@ -53,6 +53,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
 import { PI_PROVIDER } from "./adapter.ts";
+import { makePiExtendedAdapter } from "./extendedAdapter.ts";
 import {
   FAKE_SESSION_FILE,
   type FakePi,
@@ -76,6 +77,7 @@ import {
   PI_T3_INLINE_CONTEXT_COMMAND,
   PI_T3_PREPARED_COMPACTION_COMMAND,
   PI_T3_SERVICE_TIER_COMMAND,
+  PI_T3_SUBAGENTS_STATUS,
 } from "./mcpExtensionSource.ts";
 import { makePiRpcConnection, PiRpcTimeoutError } from "./rpc.ts";
 
@@ -1821,6 +1823,80 @@ describe("PiAdapter", () => {
         status: "failed",
         result: toolError,
       });
+    }),
+  );
+
+  piTest(
+    "settles a queued Pi Extended child only after its correlated Stop reply confirms settlement",
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi();
+      const adapter = yield* makePiExtendedAdapter({
+        instanceId: PI_INSTANCE_ID,
+        settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+        environment: {},
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner));
+      const harness = yield* AdapterHarness.open(adapter, {
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: sel("default"),
+        runtimePolicy: BASE_POLICY,
+      });
+      const thread = yield* harness.ensureThread();
+      yield* beginTurn(thread, fake);
+      const snapshot = (event: Record<string, unknown>) => ({
+        type: "extension_ui_request",
+        method: "setStatus",
+        statusKey: PI_T3_SUBAGENTS_STATUS,
+        statusText: JSON.stringify(event),
+      });
+      const nativeTaskId = "agent-exact-123";
+      const requestedAt = yield* DateTime.now;
+      yield* fake.emitAll(
+        snapshot({
+          kind: "ready",
+          version: 2,
+          features: ["get", "stop-settles"],
+          bridgeId: "bridge",
+        }),
+        snapshot({
+          kind: "created",
+          id: nativeTaskId,
+          type: "scout",
+          description: "Inspect the project",
+          status: "queued",
+          startedAt: DateTime.toEpochMillis(requestedAt),
+        }),
+        pi.toolEnd(
+          "call_agent",
+          "Agent",
+          textResult("Agent queued", {
+            details: { agentId: nativeTaskId, status: "background" },
+          }),
+        ),
+      );
+      const queued = yield* awaitSubagent(harness, (s) => s.status === "pending");
+      assert.isTrue(queued.canStopNatively);
+      const stop = harness.session.stopSubagent!({
+        providerThread: thread.currentProviderThread(),
+        nativeTaskId,
+        requestedAt,
+      });
+      const first = yield* stop.pipe(Effect.flip, Effect.forkChild);
+      const firstRequest = yield* fake.takeRequest("prompt");
+      const [, , firstId, agentId] = String(firstRequest["message"]).split(" ");
+      assert.strictEqual(agentId, nativeTaskId);
+      yield* fake.emit(snapshot({ kind: "stop", requestId: "other", outcome: "settled" }));
+      yield* fake.emit(snapshot({ kind: "stop", requestId: firstId, outcome: "unsettled" }));
+      assert.match((yield* Fiber.join(first)).message, /did not confirm/);
+      assert.strictEqual(harness.eventsOf("subagent.updated").at(-1)?.subagent.status, "pending");
+      const second = yield* stop.pipe(Effect.forkChild);
+      const secondRequest = yield* fake.takeRequest("prompt");
+      const [, , secondId] = String(secondRequest["message"]).split(" ");
+      yield* fake.emit(snapshot({ kind: "stop", requestId: secondId, outcome: "settled" }));
+      yield* Fiber.join(second);
+      const stopped = yield* awaitSubagent(harness, (s) => s.status === "interrupted");
+      assert.strictEqual(stopped.id, queued.id);
+      assert.isEmpty(fake.requestsOf("abort"));
     }),
   );
 

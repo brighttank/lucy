@@ -19,6 +19,7 @@ import {
   PI_T3_PREPARED_COMPACTION_COMMAND,
   PI_T3_INLINE_CONTEXT_COMMAND,
   PI_T3_SERVICE_TIER_COMMAND,
+  PI_T3_SUBAGENT_STOP_COMMAND,
 } from "./mcpExtensionSource.ts";
 import type { PiRpcRecord } from "./rpc.ts";
 
@@ -218,6 +219,7 @@ const EXTENSION_CMDS = [
   `/${PI_T3_INLINE_CONTEXT_COMMAND}`,
   `/${PI_T3_PREPARED_COMPACTION_COMMAND}`,
   `/${PI_T3_COMPACTION_POINT_COMMAND}`,
+  `/${PI_T3_SUBAGENT_STOP_COMMAND}`,
 ];
 
 export const makeFakePi = Effect.fn("FakePi.make")(function* (options: FakePiOptions = {}) {
