@@ -120,8 +120,15 @@ describe("Pi orchestration prompt section", () => {
     }
   });
 
-  it("routes delegation according to the active Pi tools on each turn", async () => {
-    const bridge = await loadMcpBridge({ activatesOnRegistration: true });
+  it.each([
+    { tool: "subagent", subagentsBridge: false, native: true },
+    { tool: "Agent", subagentsBridge: true, native: true },
+    { tool: "Agent", subagentsBridge: false, native: false },
+  ])("routes delegation with active $tool and bridge=$subagentsBridge", async (test) => {
+    const bridge = await loadMcpBridge({
+      activatesOnRegistration: true,
+      subagentsBridge: test.subagentsBridge,
+    });
     const sections: Record<string, string> = {};
     const start = () =>
       bridge.handlers.get("before_agent_start")!(
@@ -132,9 +139,42 @@ describe("Pi orchestration prompt section", () => {
     assert.include(sections.t3_code_orchestration, t3CodeOrchestrationSections(false)[0]!);
     assert.include(sections.t3_code_orchestration, PULL_REQUEST_LINKING_INSTRUCTIONS);
 
-    bridge.restoreActiveTools([...bridge.getActiveTools(), "subagent"]);
+    const withoutAgent = bridge.getActiveTools();
+    bridge.restoreActiveTools([...withoutAgent, test.tool]);
     await start();
-    assert.include(sections.t3_code_orchestration, t3CodeOrchestrationSections(true)[0]!);
+    assert.include(sections.t3_code_orchestration, t3CodeOrchestrationSections(test.native)[0]!);
+    const resumeInstruction = "resume set to the exact Agent ID";
+    if (test.tool === "Agent" && test.subagentsBridge) {
+      assert.include(sections.t3_code_orchestration, resumeInstruction);
+      assert.include(sections.t3_code_orchestration, "fresh subagent, use Agent with no resume");
+    } else {
+      assert.notInclude(sections.t3_code_orchestration, resumeInstruction);
+    }
+    bridge.restoreActiveTools(withoutAgent);
+    await start();
+    assert.include(sections.t3_code_orchestration, t3CodeOrchestrationSections(false)[0]!);
+  });
+
+  it("exposes a prior foreground Agent ID to the parent without changing its saved result", async () => {
+    const { handlers } = await loadMcpBridge({ subagentsBridge: true });
+    const context = handlers.get("context") as unknown as (event: {
+      messages: unknown[];
+    }) => { messages: unknown[] } | undefined;
+    const result = {
+      role: "toolResult",
+      toolName: "Agent",
+      details: { agentId: "agent-123" },
+      content: [{ type: "text", text: "Scan finished" }],
+    };
+    const after = context({ messages: [result] })!;
+    assert.deepEqual(after.messages, [
+      {
+        ...result,
+        content: [...result.content, { type: "text", text: "Agent ID: agent-123" }],
+      },
+    ]);
+    assert.lengthOf(result.content, 1);
+    assert.isUndefined(context(after));
   });
 });
 

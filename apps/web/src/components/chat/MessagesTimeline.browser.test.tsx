@@ -742,6 +742,40 @@ describe("MessagesTimeline work rows", () => {
     },
   );
 
+  it("opens a completed Pi Extended subagent from its timeline row", async () => {
+    setup();
+    using _threadOutlineAtom = vi
+      .spyOn(environmentThreadDetails, "threadOutlineAtom")
+      .mockReturnValue(Atom.make({ projection: { subagents: [] } }) as never);
+    const childThreadId = ThreadId.make("pi-child");
+    const onOpenThread = vi.fn();
+    await using screen = await renderTimeline(
+      [
+        {
+          id: "pi-agent-call",
+          kind: "event",
+          createdAt: CREATED_AT,
+          projectedItem: v2Item("subagent", {
+            id: "pi-agent-call",
+            title: "Inspect project",
+            status: "completed",
+            subagentId: "pi-agent",
+            origin: "provider_native",
+            driver: "piExtended",
+            providerInstanceId: "piExtended",
+            childThreadId,
+            prompt: "Inspect the project",
+            result: "Inspection complete",
+          }),
+        } as Entry,
+      ],
+      { onOpenThread },
+    );
+    await screen.getByRole("button", { name: /Worked for/ }).click();
+    await screen.getByRole("button", { name: "Open Inspect project" }).click();
+    expect(onOpenThread).toHaveBeenCalledWith(childThreadId, undefined, "primary");
+  });
+
   it("keeps the work disclosure per thread when a fork shares its agents", async () => {
     setup();
     using _threadOutlineAtom = vi

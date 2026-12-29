@@ -22,7 +22,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type { PiSettings } from "../settings.ts";
-import { PiDriver } from "./driver.ts";
+import { PiDriver, PiExtendedDriver } from "./driver.ts";
 
 const layerTest = Layer.mergeAll(
   TestProviderHost.layer({
@@ -132,6 +132,40 @@ const create = (config: Partial<PiSettings> = {}, enabled = true) =>
   });
 
 it.layer(layerTest)("PiDriver workspace discovery", (it) => {
+  it.effect("finds an existing Bun-installed Pi for Pi Extended when PATH omits it", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fileSystem.makeTempDirectoryScoped();
+      const bin = path.join(home, ".bun", "bin");
+      const executable = path.join(bin, "pi");
+      yield* fileSystem.makeDirectory(bin, { recursive: true });
+      yield* fileSystem.writeFileString(executable, "#!/bin/sh\n");
+      yield* fileSystem.chmod(executable, 0o755);
+      const { spawner, launches } = yield* makePiSpawner();
+      const instance = yield* PiExtendedDriver.create({
+        instanceId: ProviderInstanceId.make("piExtended"),
+        displayName: undefined,
+        accentColor: undefined,
+        environment: [
+          { name: "PATH", value: home, sensitive: false },
+          { name: "BUN_INSTALL", value: path.join(home, ".bun"), sensitive: false },
+        ],
+        enabled: true,
+        config: PiExtendedDriver.defaultConfig(),
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+      );
+      yield* instance.snapshot.refresh;
+      assert.isTrue((yield* instance.snapshot.getSnapshot).installed);
+      assert.equal(
+        launches.find((launch) => launch.args.includes("--version"))?.command,
+        executable,
+      );
+    }),
+  );
+
   it.effect("keeps each workspace's skills and commands separate from the machine catalog", () =>
     Effect.gen(function* () {
       const { spawner, launches } = yield* makePiSpawner();

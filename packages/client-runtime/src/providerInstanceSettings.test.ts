@@ -3,17 +3,29 @@ import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import type { ServerSettings } from "@t3tools/contracts/settings";
+import { resolveProviderInstanceEnabled, type ServerSettings } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildProviderInstanceOverridePatch,
+  deriveProviderInstanceRows,
   managedInstanceLocks,
   canWriteProviderOverride,
   planProviderInstanceUpdate,
   resolveProviderInstanceEnablement,
   resolveRemoteOperateAccess,
 } from "./providerInstanceSettings.ts";
+
+it("lists Pi Extended in Settings before it has been enabled", () => {
+  const driver = ProviderDriverKind.make("piExtended");
+  const rows = deriveProviderInstanceRows({ providerInstances: {} }, []);
+
+  expect(rows.find((row) => row.driver === driver)).toMatchObject({
+    instanceId: "piExtended",
+    isDefault: true,
+  });
+  expect(resolveProviderInstanceEnabled({ driver })).toBe(false);
+});
 
 describe("buildProviderInstanceOverridePatch", () => {
   const projectId = ProjectId.make("project-a");

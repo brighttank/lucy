@@ -21,3 +21,10 @@ export const piClient = defineProviderClient({
     ],
   },
 });
+
+export const piExtendedClient = defineProviderClient({
+  ...piClient,
+  acpRegistryAgentIds: [],
+  driverKind: ProviderDriverKind.make("piExtended"),
+  label: "Pi Extended",
+});

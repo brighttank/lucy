@@ -1,5 +1,5 @@
 // User-wide ~/.pi/agent state makes continuation identity use default instance grouping.
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { piClient, piExtendedClient } from "../client.ts";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { PiSettings } from "../settings.ts";
 import * as Effect from "effect/Effect";
@@ -18,7 +18,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { PiMaintenanceResolver } from "./maintenance.ts";
-import type { PiAdapterDriverEnv } from "./adapter.ts";
+import type { PiAdapterDriver, PiAdapterDriverEnv } from "./adapter.ts";
 import { PiProviderCapabilities } from "./capabilities.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import {
@@ -37,6 +37,7 @@ import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshot
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveCommandPath } from "@t3tools/shared/shell";
 import {
   makeCachedProviderMaintenanceResolution,
   resolveProviderMaintenanceCapabilitiesEffect,
@@ -48,8 +49,6 @@ import {
 } from "@t3tools/provider-core/server/snapshotSettings";
 
 const decodePiSettings = Schema.decodeSync(PiSettings);
-
-const DRIVER_KIND = ProviderDriverKind.make("pi");
 
 export type PiDriverEnv =
   | PiAdapterDriverEnv
@@ -63,6 +62,7 @@ export type PiDriverEnv =
 const withInstanceIdentity =
   (input: {
     readonly instanceId: ProviderInstance["instanceId"];
+    readonly driver: ProviderInstance["driverKind"];
     readonly displayName: string | undefined;
     readonly accentColor: string | undefined;
     readonly continuationGroupKey: string;
@@ -70,16 +70,19 @@ const withInstanceIdentity =
   (snapshot: ServerProviderDraft): ServerProvider => ({
     ...snapshot,
     instanceId: input.instanceId,
-    driver: DRIVER_KIND,
+    driver: input.driver,
     ...(input.displayName ? { displayName: input.displayName } : {}),
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     continuation: { groupKey: input.continuationGroupKey },
   });
 
-export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv> = {
-  driverKind: DRIVER_KIND,
+const makePiDriver = (
+  client: typeof piClient | typeof piExtendedClient,
+  loadAdapterDriver: () => Promise<typeof PiAdapterDriver>,
+): ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv> => ({
+  driverKind: client.driverKind,
   metadata: {
-    displayName: "Pi",
+    displayName: client.label,
     supportsMultipleInstances: true,
   },
   usage: piUsageReader,
@@ -103,19 +106,36 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
     const probeCwd = pathService.join(host.paths.providerStatusCacheDir, "pi-status-probe");
     const processEnv = yield* mergeProviderInstanceEnvironment(environment);
     const continuationIdentity = defaultProviderContinuationIdentity({
-      driverKind: DRIVER_KIND,
+      driverKind: client.driverKind,
       instanceId,
     });
     const stampIdentity = withInstanceIdentity({
       instanceId,
-      displayName,
+      driver: client.driverKind,
+      displayName: displayName ?? client.label,
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const home = yield* HostProcess.HomeDirectory;
+    let binaryPath = expandHomePath(config.binaryPath, home);
+    if (
+      enabled &&
+      binaryPath === "pi" &&
+      (yield* HostProcess.Platform) !== "win32" &&
+      (yield* resolveCommandPath("pi", { env: processEnv })) === null
+    ) {
+      // The desktop or dev server can start without the shell profile's Bun PATH entry.
+      const bunPi = pathService.join(
+        processEnv.BUN_INSTALL?.trim() || pathService.join(home, ".bun"),
+        "bin",
+        "pi",
+      );
+      binaryPath = (yield* resolveCommandPath(bunPi, { env: processEnv })) ?? binaryPath;
+    }
     const effectiveConfig = {
       ...config,
       enabled,
-      binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
+      binaryPath,
     } satisfies PiSettings;
     const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
       resolveProviderMaintenanceCapabilitiesEffect(PiMaintenanceResolver, {
@@ -131,12 +151,12 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
 
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
-      driver: DRIVER_KIND,
+      driver: client.driverKind,
       getCapabilities: () => Effect.succeed(PiProviderCapabilities),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
-      loadModule: () => import("./adapter.ts"),
-      create: ({ PiAdapterDriver }) =>
-        PiAdapterDriver.create({
+      loadModule: loadAdapterDriver,
+      create: (adapterDriver) =>
+        adapterDriver.create({
           instanceId,
           displayName,
           accentColor,
@@ -146,7 +166,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
         }),
     });
     const textGeneration = yield* makeLazyProviderTextGeneration({
-      driver: DRIVER_KIND,
+      driver: client.driverKind,
       load: Effect.promise(() => import("./textGeneration.ts")).pipe(
         Effect.flatMap(({ makePiTextGeneration }) =>
           makePiTextGeneration(effectiveConfig, processEnv, host.compatibility),
@@ -192,7 +212,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       Effect.mapError(
         (cause) =>
           new ProviderDriverError({
-            driver: DRIVER_KIND,
+            driver: client.driverKind,
             instanceId,
             detail: "Failed to build Pi snapshot.",
             cause,
@@ -202,7 +222,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
 
     return {
       instanceId,
-      driverKind: DRIVER_KIND,
+      driverKind: client.driverKind,
       continuationIdentity,
       displayName,
       accentColor,
@@ -218,7 +238,7 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
                 Effect.mapError(
                   (cause) =>
                     new ProviderDriverError({
-                      driver: DRIVER_KIND,
+                      driver: client.driverKind,
                       instanceId,
                       detail: "Failed to discover Pi workspace commands.",
                       cause,
@@ -236,4 +256,12 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv>
       textGeneration,
     } satisfies ProviderInstance;
   }),
-};
+});
+
+export const PiDriver = makePiDriver(piClient, () =>
+  import("./adapter.ts").then((module) => module.PiAdapterDriver),
+);
+
+export const PiExtendedDriver = makePiDriver(piExtendedClient, () =>
+  import("./extendedAdapter.ts").then((module) => module.PiExtendedAdapterDriver),
+);

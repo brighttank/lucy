@@ -332,7 +332,80 @@ function createMcpClient(endpoint: string, token: string) {
   };
 }
 
+function bridgeSubagents(pi: ExtensionAPI) {
+  let unsubscribe: (() => void)[] = [];
+  const disconnect = () => {
+    for (const off of unsubscribe) off();
+    unsubscribe = [];
+  };
+
+  pi.on("session_start", (_event, ctx) => {
+    disconnect();
+    const publish = (event: Record<string, unknown>) => {
+      ctx.ui.setStatus(piMcpConfig.SUBAGENTS_STATUS, JSON.stringify(event));
+    };
+    const pingChannel = "subagents:rpc:ping";
+    const requestId = NodeCrypto.randomUUID();
+    let ready = false;
+    const ping = () => {
+      if (!ready) pi.events.emit(pingChannel, { requestId });
+    };
+    unsubscribe.push(
+      pi.events.on(`${pingChannel}:reply:${requestId}`, (raw) => {
+        const reply = raw as {
+          success?: unknown;
+          data?: { version?: unknown; features?: unknown };
+        };
+        if (ready || reply?.success !== true || typeof reply.data?.version !== "number") return;
+        const features = Array.isArray(reply.data.features)
+          ? reply.data.features.filter((feature) => typeof feature === "string")
+          : [];
+        ready = true;
+        publish({ kind: "ready", version: reply.data.version, features });
+      }),
+      pi.events.on("subagents:ready", ping),
+    );
+    for (const kind of ["created", "started", "completed", "failed"] as const) {
+      unsubscribe.push(
+        pi.events.on(`subagents:${kind}`, (raw) => {
+          if (!ready || typeof raw !== "object" || raw === null) return;
+          const agent = raw as Record<string, unknown>;
+          if (
+            typeof agent.id !== "string" ||
+            typeof agent.type !== "string" ||
+            typeof agent.description !== "string" ||
+            typeof agent.status !== "string" ||
+            typeof agent.startedAt !== "number"
+          )
+            return;
+          publish({
+            kind,
+            id: agent.id,
+            type: agent.type,
+            status: agent.status,
+            description: agent.description.slice(0, 4_000),
+            startedAt: agent.startedAt,
+            completedAt: typeof agent.completedAt === "number" ? agent.completedAt : undefined,
+            result: typeof agent.result === "string" ? agent.result.slice(0, 10_000) : undefined,
+            error: typeof agent.error === "string" ? agent.error.slice(0, 10_000) : undefined,
+            sessionFile: typeof agent.sessionFile === "string" ? agent.sessionFile : undefined,
+            parentAgentId:
+              typeof agent.parentAgentId === "string" ? agent.parentAgentId : undefined,
+            workflowId: typeof agent.workflowId === "string" ? agent.workflowId : undefined,
+          });
+        }),
+      );
+    }
+    // A sibling may have registered its handlers before this session_start hook, or may still be loading.
+    ping();
+  });
+  pi.on("session_shutdown", disconnect);
+}
+
 export default async function t3McpExtension(pi: ExtensionAPI) {
+  const subagentsBridge = env(piMcpConfig.SUBAGENTS_BRIDGE_ENV) === "1";
+  if (subagentsBridge) bridgeSubagents(pi);
+
   // RPC has no trust prompt, so Pi skips an untrusted folder's protected resources. Session
   // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,
   // so check each session's first turn. An explicit --no-approve is deliberate and stays quiet.
@@ -550,9 +623,24 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
         relabelled = true;
         return { ...block, mimeType };
       });
-      if (!relabelled) return message;
+      const agentId =
+        subagentsBridge && message.role === "toolResult" && message.toolName === "Agent"
+          ? (message.details as { agentId?: unknown } | undefined)?.agentId
+          : undefined;
+      const idLine =
+        typeof agentId === "string" && /^[\w-]{1,128}$/.test(agentId)
+          ? `Agent ID: ${agentId}`
+          : undefined;
+      // Foreground Agent results can carry the ID only in details, which models do not see.
+      const appendId =
+        idLine !== undefined &&
+        !content.some((block) => block?.type === "text" && block.text?.includes(idLine));
+      if (!relabelled && !appendId) return message;
       changed = true;
-      return { ...message, content: next };
+      return {
+        ...message,
+        content: appendId ? [...next, { type: "text", text: idLine }] : next,
+      };
     });
     if (changed) return { messages };
   });
@@ -855,11 +943,17 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
-    const orchestration = pi.getActiveTools().includes("subagent")
+    const activeTools = pi.getActiveTools();
+    const hasNativeSubagents =
+      activeTools.includes("subagent") || (subagentsBridge && activeTools.includes("Agent"));
+    const orchestration = hasNativeSubagents
       ? piMcpConfig.ORCHESTRATION_INSTRUCTIONS
       : piMcpConfig.DELEGATE_ONLY_INSTRUCTIONS;
     const instructions =
       orchestration +
+      (subagentsBridge && activeTools.includes("Agent")
+        ? "\n\n- Pi Agent: When the user asks for the same subagent, continue that instance. If it finished, use Agent with resume set to the exact Agent ID from its earlier tool result and run_in_background: false unless the user asks for background work. If it is still running, use steer_subagent when available. An agent type or display name is not a resume ID. When the user asks for a fresh subagent, use Agent with no resume argument. Ordinary follow-ups stay with the parent unless the work needs the child."
+        : "") +
       "\n\n" +
       piMcpConfig.PULL_REQUEST_LINKING_INSTRUCTIONS +
       (env(piMcpConfig.BROWSER_TOOLS_ENV) === "1" ? "\n\n" + piMcpConfig.BROWSER_INSTRUCTIONS : "");
