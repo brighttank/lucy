@@ -5,6 +5,7 @@ import { PiSettings } from "../settings.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -18,7 +19,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { PiMaintenanceResolver } from "./maintenance.ts";
-import type { PiAdapterDriver, PiAdapterDriverEnv } from "./adapter.ts";
+import type { PiAdapterDriver, PiAdapterDriverEnv, PiExtensionFreeModels } from "./adapter.ts";
 import { PiProviderCapabilities } from "./capabilities.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import {
@@ -149,6 +150,10 @@ const makePiDriver = (
       ),
     );
 
+    const extensionFreeModels = yield* Ref.make<PiExtensionFreeModels>({
+      listed: undefined,
+      rejected: new Set(),
+    });
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: client.driverKind,
@@ -163,6 +168,7 @@ const makePiDriver = (
           environment,
           enabled,
           config: effectiveConfig,
+          extensionFreeModels,
         }),
     });
     const textGeneration = yield* makeLazyProviderTextGeneration({
@@ -179,7 +185,13 @@ const makePiDriver = (
       .pipe(
         Effect.ignore,
         Effect.andThen(
-          checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, host.compatibility),
+          checkPiProviderStatus(
+            effectiveConfig,
+            processEnv,
+            probeCwd,
+            host.compatibility,
+            (listed) => Ref.set(extensionFreeModels, { listed, rejected: new Set<string>() }),
+          ),
         ),
         Effect.map(stampIdentity),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
