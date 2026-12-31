@@ -15,6 +15,7 @@ import * as Predicate from "effect/Predicate";
 import type { MessageId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { PI_PROFILE_OPTION_ID } from "@t3tools/contracts/model";
 import type {
   OrchestrationV2ExecutionNode,
   OrchestrationV2ProviderFailure,
@@ -114,10 +115,12 @@ import {
   PI_T3_COMPACTION_POINT_STATUS,
   PI_T3_INLINE_CONTEXT_COMMAND,
   PI_T3_PREPARED_COMPACTION_COMMAND,
+  PI_T3_PROFILE_READY_COMMAND,
   PI_T3_SERVICE_TIER_COMMAND,
   PI_T3_SUBAGENT_STOP_COMMAND,
   PI_T3_SUBAGENTS_STATUS,
   T3_PI_SUBAGENTS_BRIDGE_ENV,
+  T3_PI_PROFILE_ENV,
 } from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
 
@@ -517,6 +520,10 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
+      const piProfile = getModelSelectionStringOptionValue(
+        input.modelSelection,
+        PI_PROFILE_OPTION_ID,
+      );
       const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
       const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
       const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
@@ -576,6 +583,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               ...ProviderAdapter.runtimePolicyEnvironment(input.runtimePolicy),
               T3CODE_THREAD_ID: input.threadId,
               [T3_PI_SUBAGENTS_BRIDGE_ENV]: options.subagentsBridge === true ? "1" : undefined,
+              [T3_PI_PROFILE_ENV]: piProfile,
             },
             mcpSession,
             extensionPath,
@@ -4572,6 +4580,20 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             stateData = undefined;
           }
           stateData ??= yield* request({ type: "get_state" });
+          if (piProfile !== undefined) {
+            const result = yield* request({ type: "get_commands" }, PI_SESSION_TIMEOUT_MS);
+            const commands = recordField(result, "commands");
+            if (
+              !Array.isArray(commands) ||
+              !commands.some(
+                (command) => recordString(command, "name") === PI_T3_PROFILE_READY_COMMAND,
+              )
+            ) {
+              return yield* protocolError(
+                `Pi did not activate profile "${piProfile}". Check that pi-profile is loaded and that the profile is available in this workspace.`,
+              );
+            }
+          }
           if (discoveredModels === null) yield* discoverModels();
           contextWindow = rememberModelContextWindow(recordField(stateData, "model"));
           // Capture each baseline before applying selections so our own choices cannot become Pi defaults.

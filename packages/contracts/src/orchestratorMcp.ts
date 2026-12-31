@@ -52,6 +52,7 @@ import {
   isProviderNativeSubagentThread,
 } from "./orchestrationV2.ts";
 import {
+  PiProfileName,
   ProviderOptionSelection,
   ProviderOptionSelections,
   ProviderOptionSelectionValue,
@@ -197,6 +198,11 @@ export type OrchestratorMcpTerminalDelegatedTaskStatus =
 
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   task: OrchestratorMcpPrompt,
+  piProfile: Schema.optional(
+    PiProfileName.annotate({
+      description: "Exact pi-profile name to activate in a Pi or Pi Extended child.",
+    }),
+  ),
   // Some providers send the whole target object as JSON text.
   target: Schema.optional(
     Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),

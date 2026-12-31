@@ -1,6 +1,6 @@
 import type { ServerProviderSkill, ServerProviderSlashCommand } from "@t3tools/contracts/server";
 import * as Predicate from "effect/Predicate";
-import { PI_T3_SUBAGENT_STOP_COMMAND } from "./mcpExtensionSource.ts";
+import { PI_T3_PROFILE_READY_COMMAND, PI_T3_SUBAGENT_STOP_COMMAND } from "./mcpExtensionSource.ts";
 
 // Pi RPC get_commands omits TUI builtins. Advertise /compact so T3 can map it to RPC compact.
 const PI_COMPACT_SLASH_COMMAND: ServerProviderSlashCommand = {
@@ -53,7 +53,8 @@ export function parsePiDiscoveredCommands(data: unknown): PiDiscoveredCommands {
     if (
       commandName === undefined ||
       commandName.length === 0 ||
-      commandName === PI_T3_SUBAGENT_STOP_COMMAND
+      commandName === PI_T3_SUBAGENT_STOP_COMMAND ||
+      commandName === PI_T3_PROFILE_READY_COMMAND
     )
       continue;
     const description = recordString(command, "description");

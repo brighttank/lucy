@@ -253,6 +253,7 @@ const boxProjects: ReadonlyArray<Project> = [
 ];
 
 interface BoxOptions {
+  readonly provider?: ServerProvider;
   readonly defaultThreadEnvMode?: "local" | "worktree";
   readonly workspaceRoot?: string;
 }
@@ -781,9 +782,10 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
       }),
     ),
   );
-  const boxClaudeAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
-    instanceId: boxClaude.instanceId,
-    driver: boxClaude.driver,
+  const boxProvider = options?.provider ?? boxClaude;
+  const boxAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+    instanceId: boxProvider.instanceId,
+    driver: boxProvider.driver,
     getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
     openSession: () => Effect.die("No provider process needed"),
@@ -817,8 +819,8 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
         ),
       ),
     ),
-    Layer.provide(ProviderRegistryMock.layer([boxClaude])),
-    Layer.provide(ProviderAdapterRegistry.layerFromAdapters([boxClaudeAdapter])),
+    Layer.provide(ProviderRegistryMock.layer([boxProvider])),
+    Layer.provide(ProviderAdapterRegistry.layerFromAdapters([boxAdapter])),
     Layer.provide(
       Layer.effect(
         ProjectService.ProjectService,
@@ -1528,6 +1530,31 @@ it.effect("a task naming another driver there runs on it with the options saved 
       });
       expect(result.isError).toBe(false);
       expect((yield* Ref.get(thread.launchedWith))?.modelSelection).toEqual(saved);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("passes a named Pi profile to a linked environment", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const provider = {
+        ...boxClaude,
+        instanceId: ProviderInstanceId.make("pi-box"),
+        driver: ProviderDriverKind.make("piExtended"),
+        models: [{ slug: "default", name: "Pi default", isCustom: false, capabilities: null }],
+      };
+      const { thread, a } = yield* setupDelegation({ box: { provider } });
+      const result = yield* a.call("delegate_task", {
+        task: "Review the change on the box.",
+        piProfile: "reviewer",
+        target: { environmentId: box.environmentId, providerInstanceId: provider.instanceId },
+      });
+      expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      expect((yield* Ref.get(thread.launchedWith))?.modelSelection).toEqual({
+        instanceId: provider.instanceId,
+        model: "default",
+        options: [{ id: "piProfile", value: "reviewer" }],
+      });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

@@ -9,7 +9,12 @@ import {
   type RunId,
   type ProjectId,
 } from "@t3tools/contracts/baseSchemas";
-import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
+import {
+  PI_PROFILE_OPTION_ID,
+  PiProfileName,
+  type ProviderOptionDescriptor,
+  type ProviderOptionSelection,
+} from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isMovedThreadId,
@@ -733,6 +738,7 @@ export function savedModelOptions(
 function invalidOptionSelections(
   selections: ReadonlyArray<ProviderOptionSelection>,
   descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+  driver: ServerProvider["driver"],
 ): ReadonlyArray<string> {
   const problems: Array<string> = [];
   const seen = new Set<string>();
@@ -742,6 +748,14 @@ function invalidOptionSelections(
       continue;
     }
     seen.add(selection.id);
+    if (selection.id === PI_PROFILE_OPTION_ID) {
+      if ((driver !== "pi" && driver !== "piExtended") || !isPiProfileName(selection.value)) {
+        problems.push(
+          "A Pi profile requires a valid profile name and a Pi or Pi Extended provider.",
+        );
+      }
+      continue;
+    }
     if (descriptors === undefined) continue;
     const descriptor = descriptors.find((candidate) => candidate.id === selection.id);
     if (descriptor === undefined) {
@@ -766,6 +780,8 @@ function invalidOptionSelections(
   return problems;
 }
 
+const isPiProfileName = Schema.is(PiProfileName);
+
 /** Validate and normalize requested options against the model's advertised option descriptors. */
 export const validateModelOptions = (
   provider: ServerProvider,
@@ -776,7 +792,7 @@ export const validateModelOptions = (
   const descriptors = descriptorModel?.capabilities?.optionDescriptors;
   const normalized = withLegacyUltracodeEffort(descriptors, options);
   if (normalized === undefined) return Effect.undefined;
-  const invalid = invalidOptionSelections(normalized, descriptors);
+  const invalid = invalidOptionSelections(normalized, descriptors, provider.driver);
   return invalid.length > 0
     ? Effect.fail(
         failure(
@@ -2388,17 +2404,22 @@ const make = Effect.gen(function* () {
 
     const inheritedSelection = input.parent.thread.modelSelection;
     const requestedModel = input.target?.model;
+    const selectsPiProfile =
+      (provider.driver === "pi" || provider.driver === "piExtended") &&
+      input.target?.options?.some((option) => option.id === PI_PROFILE_OPTION_ID);
     const antigravityTarget =
       requestedModel === undefined ? undefined : antigravitySuffixedModel(provider, requestedModel);
     const model =
       antigravityTarget?.model ??
       requestedModel ??
-      (instanceId === inheritedSelection.instanceId
-        ? inheritedSelection.model
-        : input.skipProjectEnablementFilter === true
-          ? // A retry only replays its accepted command, so it resolves as before preferences.
-            provider.models[0]?.slug
-          : yield* instanceDefaultModel(provider));
+      (selectsPiProfile
+        ? "default"
+        : instanceId === inheritedSelection.instanceId
+          ? inheritedSelection.model
+          : input.skipProjectEnablementFilter === true
+            ? // A retry only replays its accepted command, so it resolves as before preferences.
+              provider.models[0]?.slug
+            : yield* instanceDefaultModel(provider));
     if (model === undefined) {
       return yield* failure(
         "model_unavailable",
@@ -2441,12 +2462,15 @@ const make = Effect.gen(function* () {
     }
 
     let options: ReadonlyArray<ProviderOptionSelection> | undefined;
-    if (selectsModel(inheritedSelection, provider, model)) {
+    if (!selectsPiProfile && selectsModel(inheritedSelection, provider, model)) {
       options = knownOptions(
-        withLegacyUltracodeEffort(descriptors, inheritedSelection.options),
+        withLegacyUltracodeEffort(
+          descriptors,
+          inheritedSelection.options?.filter((option) => option.id !== PI_PROFILE_OPTION_ID),
+        ),
         descriptors,
       );
-    } else if (input.skipProjectEnablementFilter !== true) {
+    } else if (!selectsPiProfile && input.skipProjectEnablementFilter !== true) {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
@@ -3706,7 +3730,20 @@ const make = Effect.gen(function* () {
         },
       };
     }),
-    delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
+    delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, raw) {
+      const input =
+        raw.piProfile === undefined
+          ? raw
+          : {
+              ...raw,
+              target: {
+                ...raw.target,
+                options: [
+                  ...(raw.target?.options ?? []),
+                  { id: PI_PROFILE_OPTION_ID, value: raw.piProfile },
+                ],
+              },
+            };
       const title = firstLineTitle(input.title);
       const environmentId =
         input.target === undefined

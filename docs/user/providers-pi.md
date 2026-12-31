@@ -18,6 +18,7 @@ Run your existing [Pi](https://pi.dev) (**0.84.3+**, Node.js **22.19+**) install
 - **Native sessions**: Resume, rollback, and same-instance forks use Pi's native session files; switching providers uses a [portable handoff](./portable-handoffs.md).
 - **Skills & extensions**: Pi user and trusted project skills appear in `$`. Extension `select`, `confirm`, `input`, and `editor` dialogs render in the composer, notifications appear in the activity log, and status text appears near the composer.
 - **Subagents**: T3 Code's `delegate_task` creates full child threads; Pi's example `subagent` extension also displays task progress/results (read-only).
+- **Named Pi profiles**: With `pi-profile` loaded, a profile's `profile_agents` list appears on T3 Code's delegation tool. Ask the parent to use an advertised profile and it can pass the name as `piProfile` when delegating to Pi or Pi Extended. The child uses the profile's model unless the delegation specifies another model.
 
 ## Permission modes
 

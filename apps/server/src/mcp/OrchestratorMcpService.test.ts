@@ -3027,6 +3027,88 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       ),
   );
 
+  it.effect("dispatches a named Pi child with its profile and rejects a non-Pi target", () =>
+    Effect.gen(function* () {
+      const piInstanceId = ProviderInstanceId.make("piExtended");
+      const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      const task = makeSubagent({
+        id: taskId,
+        threadId: parentThreadId,
+        runId: parentRunId,
+        parentNodeId,
+        providerInstanceId: piInstanceId,
+        childThreadId,
+        prompt: "Review the diff.",
+        model: "default",
+        status: "running",
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const rejected = yield* service
+          .delegateTask(scope, {
+            task: "Review the diff.",
+            piProfile: "Review specialist",
+            clientRequestId: "profile-non-pi",
+          })
+          .pipe(Effect.flip);
+        assert.equal(rejected.code, "invalid_request");
+        yield* service.delegateTask(scope, {
+          task: "Review the diff.",
+          piProfile: "Review specialist",
+          target: { providerInstanceId: piInstanceId },
+          clientRequestId: "profile-pi",
+        });
+        const commands = yield* Ref.get(dispatched);
+        assert.lengthOf(commands, 1);
+        assert.deepInclude(commands[0], {
+          type: "delegated_task.request",
+          task: "Review the diff.",
+          modelSelection: {
+            instanceId: piInstanceId,
+            model: "default",
+            options: [{ id: "piProfile", value: "Review specialist" }],
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorMcp({
+            providers: [
+              providerSnapshot({
+                instanceId: codexInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                model: "gpt-5.4",
+              }),
+              providerSnapshot({
+                instanceId: piInstanceId,
+                driver: ProviderDriverKind.make("piExtended"),
+                model: "default",
+              }),
+            ],
+            adapterInstanceIds: [codexInstanceId, piInstanceId],
+            wrapThreads: (real) =>
+              ThreadManagementService.ThreadManagementService.of({
+                ...real,
+                hasReceipt: () => Effect.succeed(false),
+                getThreadRecords: (threadId) =>
+                  Ref.get(dispatched).pipe(
+                    Effect.map((commands) =>
+                      threadId === parentThreadId
+                        ? parentProjection(commands.length ? [task] : [])
+                        : childProjection,
+                    ),
+                  ),
+                dispatch: (command) =>
+                  Ref.update(dispatched, (commands) => [...commands, command]).pipe(
+                    Effect.as({ sequence: 1, storedEvents: [subagentUpdatedEvent(1, task)] }),
+                  ),
+              }),
+          }),
+        ),
+      );
+    }),
+  );
+
   it.effect("driver-only delegation skips an instance the project turned off", () =>
     Effect.gen(function* () {
       const altInstanceId = ProviderInstanceId.make("codex-alt");

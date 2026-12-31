@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
 import { repositoryGroupingKeyOf } from "@t3tools/contracts/environment";
+import { PI_PROFILE_OPTION_ID } from "@t3tools/contracts/model";
 import type {
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
@@ -325,8 +326,14 @@ const make = Effect.gen(function* () {
               providerInstanceId: target.providerInstanceId,
               inheritedInstanceId: inherited.instanceId,
             });
+      const selectsPiProfile = target.options?.some((option) => option.id === PI_PROFILE_OPTION_ID);
       const model =
-        target.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
+        target.model ??
+        (selectsPiProfile
+          ? "default"
+          : instanceId === inherited.instanceId
+            ? inherited.model
+            : undefined);
       if (model === undefined) {
         return yield* new OrchestratorMcpFailure({
           code: "target_required",
@@ -336,7 +343,7 @@ const make = Effect.gen(function* () {
       const inheritedOptions =
         instanceId === inherited.instanceId && model === inherited.model
           ? // Unset here stays unset there, where omitted options mean the ones saved there.
-            (inherited.options ?? [])
+            (inherited.options ?? []).filter((option) => option.id !== PI_PROFILE_OPTION_ID)
           : undefined;
       // Only full access may pick an agent's own mode there, and the other side cannot see
       // that this thread already runs in one. Below that the task starts in the agent's default.
