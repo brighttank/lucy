@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Pi extensions run outside Effect; these tests exercise their native filesystem boundary.
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
@@ -13,6 +14,7 @@ import {
   PI_T3_COMPACTION_POINT_COMMAND,
   PI_T3_COMPACTION_POINT_STATUS,
   PI_T3_INLINE_CONTEXT_COMMAND,
+  PI_T3_TASKS_STATUS,
   PI_T3_PREPARED_COMPACTION_COMMAND,
   PI_T3_SERVICE_TIER_COMMAND,
 } from "./mcpExtensionSource.ts";
@@ -83,6 +85,102 @@ async function loadHooks(
   });
   return handlers;
 }
+
+it("observes the npm pi-tasks store across atomic writes, clearing, and session switches", async () => {
+  const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-task-bridge-"));
+  const hooks = new Map<string, Array<(...args: ReadonlyArray<unknown>) => unknown>>();
+  const fire = async (name: string, ...args: ReadonlyArray<unknown>) => {
+    for (const hook of hooks.get(name) ?? []) await hook(...args);
+  };
+
+  try {
+    const packageDir = NodePath.join(dir, "node_modules", "@tintinweb", "pi-tasks");
+    const taskDir = NodePath.join(dir, ".pi", "tasks");
+    await NodeFSP.mkdir(packageDir, { recursive: true });
+    await NodeFSP.mkdir(taskDir, { recursive: true });
+    await NodeFSP.writeFile(
+      NodePath.join(packageDir, "package.json"),
+      JSON.stringify({ name: "@tintinweb/pi-tasks", version: "0.9.1" }),
+    );
+    await mcpExtensionScript.runInNewContext({
+      NodeFS,
+      NodeFSP,
+      NodePath,
+      getAgentDir: () => dir,
+      process: { env: { T3_PI_TASKS_BRIDGE: "1" }, argv: [] },
+      pi: {
+        on: (name: string, hook: (...args: ReadonlyArray<unknown>) => unknown) => {
+          hooks.set(name, [...(hooks.get(name) ?? []), hook]);
+        },
+        registerCommand: () => {},
+        getAllTools: () => [
+          { name: "TaskList", sourceInfo: { path: NodePath.join(packageDir, "src/index.ts") } },
+        ],
+      },
+    });
+
+    let sessionId = "first-session";
+    let received = Promise.withResolvers<unknown>();
+    const ctx = {
+      cwd: dir,
+      sessionManager: {
+        getSessionFile: () => NodePath.join(dir, `${sessionId}.jsonl`),
+        getSessionId: () => sessionId,
+      },
+      ui: {
+        notify: () => {},
+        setStatus: (key: string, value: string) => {
+          assert.equal(key, PI_T3_TASKS_STATUS);
+          received.resolve(JSON.parse(value));
+        },
+      },
+    };
+    const path = NodePath.join(taskDir, "tasks-first-session.json");
+    const task = { id: "1", subject: "Read the changes", status: "in_progress" };
+    const writeStore = async (status: string) => {
+      const staging = path + ".tmp";
+      await NodeFSP.writeFile(
+        staging,
+        JSON.stringify({
+          nextId: 2,
+          tasks: [{ ...task, status, metadata: { agentId: "agent-1" } }],
+        }),
+      );
+      await NodeFSP.rename(staging, path);
+    };
+    const snapshot = () => ({
+      version: 1,
+      sessionId,
+      sessionFile: ctx.sessionManager.getSessionFile(),
+    });
+
+    await writeStore("in_progress");
+    await fire("session_start", {}, ctx);
+    assert.deepEqual(await received.promise, { ...snapshot(), tasks: [task], executing: true });
+
+    received = Promise.withResolvers();
+    await writeStore("completed");
+    assert.deepEqual(await received.promise, {
+      ...snapshot(),
+      tasks: [{ ...task, status: "completed" }],
+      executing: false,
+    });
+
+    received = Promise.withResolvers();
+    await NodeFSP.unlink(path);
+    assert.deepEqual(await received.promise, { ...snapshot(), tasks: [], executing: false });
+
+    received = Promise.withResolvers();
+    sessionId = "second-session";
+    await writeStore("in_progress");
+    await fire("session_shutdown", {}, ctx);
+    await fire("session_start", {}, ctx);
+    assert.deepEqual(await received.promise, { ...snapshot(), tasks: [], executing: false });
+  } finally {
+    await fire("session_shutdown", { reason: "quit" });
+    await NodeFSP.rm(dir, { recursive: true, force: true });
+  }
+});
 
 describe("Pi orchestration prompt section", () => {
   it.each([

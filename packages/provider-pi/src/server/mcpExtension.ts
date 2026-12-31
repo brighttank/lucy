@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, effecttsgo/global-timers, t3code/no-global-process-runtime -- Pi runs this extension in its own Node process without Effect.
 import {
+  getAgentDir,
   stripFrontmatter,
   type AgentToolResult,
   type CompactionResult,
@@ -7,6 +8,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -523,29 +525,160 @@ function bridgeSubagents(pi: ExtensionAPI) {
   pi.on("session_shutdown", disconnect);
 }
 
+// Missing files represent empty stores. An unreadable or invalid store cannot clear a list.
+async function readPiTasksJson(path: string): Promise<Record<string, unknown> | null | undefined> {
+  try {
+    const file = await NodeFSP.open(path, NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return undefined;
+      const value: unknown = JSON.parse(await file.readFile("utf8"));
+      return value !== null && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : undefined;
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+  }
+}
+
+async function piTasksStorePaths(pi: ExtensionAPI, cwd: string, sessionId: string) {
+  const tool = pi.getAllTools().find(({ name }) => name === "TaskList");
+  if (!tool) return [];
+  const manifest = await readPiTasksJson(
+    NodePath.resolve(NodePath.dirname(tool.sourceInfo.path), "..", "package.json"),
+  );
+  if (
+    manifest?.["name"] !== "@tintinweb/pi-tasks" ||
+    typeof manifest["version"] !== "string" ||
+    !/^0\.9\.\d+$/.test(manifest["version"])
+  )
+    return [];
+
+  const override = env("PI_TASKS");
+  if (override === "off") return [];
+  if (override) {
+    return [
+      override.startsWith("/") || override.startsWith(".")
+        ? NodePath.resolve(cwd, override)
+        : NodePath.join(NodeOS.homedir(), ".pi", "tasks", `${override}.json`),
+    ];
+  }
+
+  const [global, project] = await Promise.all([
+    readPiTasksJson(NodePath.join(getAgentDir(), "tasks-config.json")),
+    readPiTasksJson(NodePath.join(cwd, ".pi", "tasks-config.json")),
+  ]);
+  const scope = project?.["taskScope"] ?? global?.["taskScope"] ?? "session";
+  const workspace = NodePath.join(cwd, ".pi", "tasks");
+  if (scope === "project") return [NodePath.join(workspace, "tasks.json")];
+  if (scope !== "session" && scope !== "session-global") return [];
+
+  const filename = `tasks-${sessionId}.json`;
+  const local = NodePath.join(workspace, filename);
+  if (scope === "session") return [local];
+  // pi-tasks retains existing workspace files even with session-global enabled.
+  const projectKey = `--${NodePath.resolve(cwd)
+    .replace(/^[/\\]/, "")
+    .replace(/[/\\:]/g, "-")}--`;
+  return [local, NodePath.join(getAgentDir(), "tasks", "sessions", projectKey, filename)];
+}
+
+function bridgePersistedTasks(pi: ExtensionAPI) {
+  let disconnect: (() => void) | undefined;
+  let refresh: (() => Promise<void>) | undefined;
+  pi.on("session_start", async (_event, ctx) => {
+    disconnect?.();
+    let closed = false;
+    const watches: Array<{ path: string; listener: () => void }> = [];
+    disconnect = () => {
+      closed = true;
+      refresh = undefined;
+      for (const { path, listener } of watches) NodeFS.unwatchFile(path, listener);
+    };
+
+    const sessionId = ctx.sessionManager.getSessionId();
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    if (!sessionFile || !/^[\w-]+$/.test(sessionId)) return;
+    const paths = await piTasksStorePaths(pi, ctx.cwd, sessionId);
+    if (closed || paths.length === 0) return;
+
+    let lastSnapshot: string | undefined;
+    let pending = Promise.resolve();
+    refresh = () => {
+      pending = pending
+        .then(async () => {
+          if (closed) return;
+          let stored: Record<string, unknown> | null | undefined = null;
+          for (const path of paths) {
+            stored = await readPiTasksJson(path);
+            if (stored !== null) break;
+          }
+          if (
+            closed ||
+            ctx.sessionManager.getSessionId() !== sessionId ||
+            ctx.sessionManager.getSessionFile() !== sessionFile ||
+            stored === undefined
+          )
+            return;
+
+          const rows = stored === null ? [] : stored["tasks"];
+          if (!Array.isArray(rows)) return;
+          let executing = false;
+          const tasks = [];
+          for (const row of rows) {
+            const task = row as {
+              id?: unknown;
+              subject?: unknown;
+              status?: unknown;
+              metadata?: { agentId?: unknown };
+            } | null;
+            if (
+              typeof task?.id !== "string" ||
+              typeof task.subject !== "string" ||
+              (task.status !== "pending" &&
+                task.status !== "in_progress" &&
+                task.status !== "completed")
+            )
+              return;
+            tasks.push({ id: task.id, subject: task.subject, status: task.status });
+            if (task.status === "in_progress" && typeof task.metadata?.agentId === "string") {
+              executing = true;
+            }
+          }
+          const status = JSON.stringify({ version: 1, sessionId, sessionFile, tasks, executing });
+          if (status === lastSnapshot) return;
+          lastSnapshot = status;
+          ctx.ui.setStatus(piMcpConfig.TASKS_STATUS, status);
+        })
+        .catch(() => undefined);
+      return pending;
+    };
+    // watchFile follows atomic replacements and a store that has yet to be created.
+    for (const path of paths) {
+      const listener = () => {
+        void refresh?.();
+      };
+      NodeFS.watchFile(path, { persistent: false, interval: 1_000 }, listener);
+      watches.push({ path, listener });
+    }
+    await refresh();
+  });
+  pi.on("tool_result", async (event) => {
+    if (event.toolName.startsWith("Task")) await refresh?.();
+  });
+  pi.on("session_shutdown", () => {
+    disconnect?.();
+    disconnect = undefined;
+  });
+}
+
 export default async function t3McpExtension(pi: ExtensionAPI) {
   const subagentsBridge = env(piMcpConfig.SUBAGENTS_BRIDGE_ENV) === "1";
   if (subagentsBridge) bridgeSubagents(pi);
-  if (env(piMcpConfig.TASKS_BRIDGE_ENV) === "1") {
-    let disconnect: (() => void) | undefined;
-    pi.on("session_start", (_event, ctx) => {
-      disconnect?.();
-      disconnect = pi.events.on("pi-tasks:snapshot", (raw) => {
-        const snapshot = raw as { sessionId?: unknown; sessionFile?: unknown } | null;
-        if (
-          snapshot?.sessionId !== ctx.sessionManager.getSessionId() ||
-          snapshot?.sessionFile !== ctx.sessionManager.getSessionFile()
-        )
-          return;
-        ctx.ui.setStatus(piMcpConfig.TASKS_STATUS, JSON.stringify(raw));
-      });
-      pi.events.emit("pi-tasks:request-snapshot", { version: 1 });
-    });
-    pi.on("session_shutdown", () => {
-      disconnect?.();
-      disconnect = undefined;
-    });
-  }
+  if (env(piMcpConfig.TASKS_BRIDGE_ENV) === "1") bridgePersistedTasks(pi);
 
   // RPC has no trust prompt, so Pi skips an untrusted folder's protected resources. Session
   // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,
