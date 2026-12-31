@@ -759,7 +759,15 @@
         </div>
       </div>
     </div>
+    <template id="lucy-boot-logo">
+      <img id="boot-shell-logo" src="../../lucy_logo.png" alt="Lucy" />
+    </template>
     <script>
+      if (desktopDisplayName === "Lucy") {
+        const logo = document.getElementById("lucy-boot-logo").content.firstElementChild;
+        document.getElementById("boot-shell-logo").replaceWith(logo);
+        document.getElementById("boot-shell-card").setAttribute("aria-label", desktopDisplayName);
+      }
       const migrationPanel = document.getElementById("boot-shell-progress");
       const readMigrationProgress = window.desktopBridge?.getDatabaseMigrationProgress;
       if (readMigrationProgress && migrationPanel) {

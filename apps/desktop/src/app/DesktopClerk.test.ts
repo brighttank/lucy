@@ -80,6 +80,7 @@ const layerDesktopClerk = (
   const branding = DesktopEnvironment.resolveDesktopAppBranding({
     isDevelopment,
     appVersion: "0.1.15",
+    platform: "linux",
   });
   const environment = DesktopEnvironment.DesktopEnvironment.of({
     stateDir,

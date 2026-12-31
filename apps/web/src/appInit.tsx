@@ -185,13 +185,16 @@ function startDocumentTitle(router: AppRouter): void {
             ),
           );
     const title = resolveWindowTitle({
-      appDisplayName: resolveServerBackedAppDisplayName({
-        baseName: APP_BASE_NAME,
-        fallbackDisplayName: APP_DISPLAY_NAME,
-        fallbackStageLabel: APP_STAGE_LABEL,
-        primaryServerVersion:
-          appAtomRegistry.get(primaryServerConfigAtom)?.environment.serverVersion ?? null,
-      }),
+      appDisplayName:
+        isElectron && APP_DISPLAY_NAME === APP_BASE_NAME
+          ? APP_DISPLAY_NAME
+          : resolveServerBackedAppDisplayName({
+              baseName: APP_BASE_NAME,
+              fallbackDisplayName: APP_DISPLAY_NAME,
+              fallbackStageLabel: APP_STAGE_LABEL,
+              primaryServerVersion:
+                appAtomRegistry.get(primaryServerConfigAtom)?.environment.serverVersion ?? null,
+            }),
       projectTitle: project ? (scratchProjectDefaultLabel(project, m) ?? project.title) : null,
       threadTitle: thread?.title ?? null,
       ...(getClientSettings().screenReaderWindowTitle && {

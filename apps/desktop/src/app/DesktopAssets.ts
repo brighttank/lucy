@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import desktopPackage from "../../package.json" with { type: "json" };
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
 export interface DesktopIconPaths {
@@ -64,12 +65,10 @@ const resolveResourcePath = Effect.fn("desktop.assets.resolveResourcePath")(func
 const sourceTreeIconFileNames = {
   dev: {
     ico: "blueprint-windows.ico",
-    macPng: "blueprint-macos-1024.png",
     universalPng: "blueprint-universal-1024.png",
   },
   prod: {
     ico: "t3-black-windows.ico",
-    macPng: "black-macos-1024.png",
     universalPng: "black-universal-1024.png",
   },
 } as const;
@@ -79,14 +78,12 @@ function resolveSourceTreeIconPath(
   ext: keyof DesktopIconPaths,
 ): string | undefined {
   if (environment.isPackaged || ext === "icns") return undefined;
+  if (environment.platform === "darwin" && ext === "png") {
+    return environment.path.join(environment.rootDir, desktopPackage.macIconPath);
+  }
   const brand = environment.isDevelopment ? "dev" : "prod";
   const fileNames = sourceTreeIconFileNames[brand];
-  const fileName =
-    ext === "ico"
-      ? fileNames.ico
-      : environment.platform === "darwin"
-        ? fileNames.macPng
-        : fileNames.universalPng;
+  const fileName = ext === "ico" ? fileNames.ico : fileNames.universalPng;
   return environment.path.join(environment.rootDir, "assets", brand, fileName);
 }
 

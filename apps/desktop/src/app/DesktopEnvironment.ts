@@ -11,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
+import desktopPackage from "../../package.json" with { type: "json" };
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
 import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
@@ -105,8 +106,16 @@ function resolveDesktopAppStageLabel(input: {
 export function resolveDesktopAppBranding(input: {
   readonly isDevelopment: boolean;
   readonly appVersion: string;
+  readonly platform: NodeJS.Platform;
 }): DesktopAppBranding {
   const stageLabel = resolveDesktopAppStageLabel(input);
+  if (input.platform === "darwin") {
+    return {
+      baseName: desktopPackage.macProductName,
+      displayName: desktopPackage.macProductName,
+      stageLabel,
+    };
+  }
   return {
     baseName: APP_BASE_NAME,
     stageLabel,
@@ -174,6 +183,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
   const branding = resolveDesktopAppBranding({
     isDevelopment,
     appVersion: input.appVersion,
+    platform: input.platform,
   });
   const displayName = branding.displayName;
   const stateDir = resolveDesktopStateDir({

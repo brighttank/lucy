@@ -44,5 +44,7 @@
     "tailwindcss": "^4.0.0",
     "vite-plus": "catalog:"
   },
+  "macIconPath": "lucy_logo.png",
+  "macProductName": "Lucy",
   "productName": "T3 Code (Beta)"
 }
