@@ -1,3 +1,4 @@
+import { decodePiTaskSnapshot, samePiTaskList, type TaskSnapshot } from "./taskSnapshots.ts";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
@@ -12,7 +13,7 @@ import { commandDescription } from "@t3tools/shared/toolActivity";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import * as Predicate from "effect/Predicate";
-import type { MessageId } from "@t3tools/contracts/baseSchemas";
+import { PlanId, type MessageId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { PI_PROFILE_OPTION_ID } from "@t3tools/contracts/model";
@@ -120,6 +121,8 @@ import {
   PI_T3_SUBAGENT_STOP_COMMAND,
   PI_T3_SUBAGENTS_STATUS,
   T3_PI_SUBAGENTS_BRIDGE_ENV,
+  T3_PI_TASKS_BRIDGE_ENV,
+  PI_T3_TASKS_STATUS,
   T3_PI_PROFILE_ENV,
 } from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
@@ -156,6 +159,7 @@ const SETTLE_PROBE_RETRY_DELAY = Duration.millis(100);
 export interface PiAdapterOptions {
   readonly driver?: ProviderDriverKind;
   readonly subagentsBridge?: boolean;
+  readonly tasksBridge?: boolean;
   readonly instanceId: ProviderInstanceId;
   readonly settings: PiSettings;
   readonly environment: NodeJS.ProcessEnv;
@@ -583,6 +587,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               ...ProviderAdapter.runtimePolicyEnvironment(input.runtimePolicy),
               T3CODE_THREAD_ID: input.threadId,
               [T3_PI_SUBAGENTS_BRIDGE_ENV]: options.subagentsBridge === true ? "1" : undefined,
+              [T3_PI_TASKS_BRIDGE_ENV]: options.tasksBridge === true ? "1" : undefined,
               [T3_PI_PROFILE_ENV]: piProfile,
             },
             mcpSession,
@@ -889,14 +894,94 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           });
         });
 
-      const resetSubagentsBridge = Effect.fnUntraced(function* () {
+      let taskSnapshot: TaskSnapshot | undefined;
+      let taskSessionId: string | undefined;
+      let taskBinding:
+        | {
+            threadId: NonNullable<OrchestrationV2ProviderThread["appThreadId"]>;
+            snapshot: TaskSnapshot;
+          }
+        | undefined;
+      let executingTasks = false;
+
+      const publishTaskSnapshot = Effect.fnUntraced(function* () {
+        const providerThread = threadState?.providerThread;
+        const threadId = providerThread?.appThreadId;
+        if (
+          !taskSnapshot ||
+          threadId == null ||
+          taskSnapshot.sessionId !== taskSessionId ||
+          path.resolve(cwd, taskSnapshot.sessionFile) !== providerThread?.nativeThreadRef?.nativeId
+        )
+          return;
+        const { sessionId, executing, tasks } = taskSnapshot;
+        executingTasks = executing;
+        const capabilities = sessionEntity.capabilities ?? PiProviderCapabilities;
+        if (!capabilities.planning.emitsTodoList) {
+          sessionEntity = {
+            ...sessionEntity,
+            capabilities: {
+              ...capabilities,
+              planning: { ...capabilities.planning, emitsTodoList: true },
+            },
+          };
+          yield* updateProviderSession(sessionEntity.status);
+        }
+        if (
+          taskBinding?.threadId === threadId &&
+          samePiTaskList(taskBinding.snapshot, taskSnapshot)
+        ) {
+          return;
+        }
+        taskBinding = { threadId, snapshot: taskSnapshot };
+        const nodeId = idAllocator.derive.nodeFromProviderItem({
+          driver,
+          nativeItemId: `task-list:${threadId}`,
+        });
+        yield* emit({
+          type: "plan.updated",
+          driver,
+          plan: {
+            kind: "todo_list",
+            id: PlanId.make(`plan:${nodeId}`),
+            nodeId,
+            threadId,
+            runId: null,
+            providerInstanceId: options.instanceId,
+            status: "active",
+            steps: tasks.map(({ id, subject, status }) => ({
+              id: `${sessionId}:${id}`,
+              text: subject.trim() || `#${id}`,
+              status: status === "in_progress" ? "running" : status,
+            })),
+          },
+        });
+      });
+
+      const bindTaskSession = Effect.fnUntraced(function* (stateData: unknown) {
+        if (options.tasksBridge !== true) return;
+        const sessionId = recordString(stateData, "sessionId");
+        if (taskSessionId !== sessionId) executingTasks = false;
+        taskSessionId = sessionId;
+        yield* publishTaskSnapshot();
+      });
+
+      const resetExtensionBridges = Effect.fnUntraced(function* () {
         unassignedSubagentUpdates.clear();
         subagentStopBridgeId = undefined;
         for (const reply of pendingSubagentStops.values()) {
           yield* Deferred.succeed(reply, "failed");
         }
         pendingSubagentStops.clear();
-        if (sessionEntity.capabilities?.subagents.exposesSubagentThreadIds !== true) return;
+        taskSnapshot = undefined;
+        taskSessionId = undefined;
+        executingTasks = false;
+        const capabilities = sessionEntity.capabilities;
+        if (
+          capabilities?.subagents.exposesSubagentThreadIds !== true &&
+          capabilities?.planning.emitsTodoList !== true
+        )
+          return;
         sessionEntity = { ...sessionEntity, capabilities: PiProviderCapabilities };
         yield* updateProviderSession(sessionEntity.status);
       });
@@ -1008,7 +1093,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       const replaceConnection = Effect.fnUntraced(function* () {
         yield* Scope.close(started.scope, Exit.void);
         yield* sessionEventPermit.withPermits(1)(
-          cancelPendingPrompts(yield* DateTime.now).pipe(Effect.andThen(resetSubagentsBridge())),
+          cancelPendingPrompts(yield* DateTime.now).pipe(Effect.andThen(resetExtensionBridges())),
         );
         started = yield* startConnection().pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -2319,7 +2404,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           sessionEntity = {
             ...sessionEntity,
             capabilities: {
-              ...PiProviderCapabilities,
+              ...(sessionEntity.capabilities ?? PiProviderCapabilities),
               subagents: {
                 ...PiProviderCapabilities.subagents,
                 exposesSubagentThreadIds: true,
@@ -2994,7 +3079,10 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       });
 
       // Extensions can move Pi to another session file (ctx.newSession); resume that one.
-      const adoptLiveSessionFile = (state: PiThreadState, stateData: unknown) => {
+      const adoptLiveSessionFile = Effect.fnUntraced(function* (
+        state: PiThreadState,
+        stateData: unknown,
+      ) {
         const sessionFile = stateSessionFile(stateData);
         const previousFile = state.providerThread.nativeThreadRef?.nativeId;
         if (sessionFile === undefined || sessionFile === previousFile) return;
@@ -3005,7 +3093,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           nativeThreadRef: providerRef(sessionFile),
         };
         lastNativeThreadId = sessionFile;
-      };
+        yield* bindTaskSession(stateData);
+      });
 
       const scheduleSettleProbe = (
         turn: ActivePiTurn,
@@ -3057,7 +3146,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             if (threadState !== null) threadState.settledTurn = null;
             reset.previous = sessionEntity.extensionStatuses ?? [];
             reset.touched.clear();
-            yield* resetSubagentsBridge();
+            yield* resetExtensionBridges();
             yield* clearExtensionStatuses();
             yield* Deferred.succeed(reset.ready, undefined);
           }
@@ -3065,6 +3154,16 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         }
         // A native wake may wait for a turn owner; status belongs to the live session immediately.
         if (event["type"] === "extension_ui_request" && event["method"] === "setStatus") {
+          if (recordString(event, "statusKey") === PI_T3_TASKS_STATUS) {
+            if (options.tasksBridge === true) {
+              const snapshot = decodePiTaskSnapshot(recordString(event, "statusText") ?? "");
+              if (snapshot !== undefined) {
+                taskSnapshot = snapshot;
+                yield* publishTaskSnapshot();
+              }
+            }
+            return;
+          }
           if (recordString(event, "statusKey") === PI_T3_SUBAGENTS_STATUS) {
             if (options.subagentsBridge === true) {
               yield* handleBridgedSubagent(
@@ -3483,7 +3582,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               const liveState = yield* request({ type: "get_state" }, 2_000).pipe(
                 Effect.orElseSucceed(() => undefined),
               );
-              adoptLiveSessionFile(state, liveState);
+              yield* adoptLiveSessionFile(state, liveState);
               yield* finalizeTurn(state);
               return;
             }
@@ -3727,7 +3826,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             ) {
               turn.settleWhenIdle = false;
               if (state === null) return;
-              adoptLiveSessionFile(state, data);
+              yield* adoptLiveSessionFile(state, data);
               yield* finalizeTurn(state);
             }
             return;
@@ -4678,6 +4777,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           );
           lastKnownLeaf = baseline?.leafId ?? null;
           leafCursorStale = baseline === null;
+          yield* sessionEventPermit.withPermits(1)(bindTaskSession(stateData));
           if (publish)
             yield* emit({
               type: "provider_thread.updated",
@@ -4923,10 +5023,12 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         events: Stream.fromQueue(events),
         backgroundTasksEndWithProcess: true,
         ...(options.subagentsBridge === true ? { stopSubagent } : {}),
-        // An async pi-subagents run or outlived open tool dies with the Pi process, so the session stays loaded.
+        // TaskExecute needs the Pi process alive, but its snapshots reach the session manager
+        // directly. The root run's thread-scoped probe does not wait for those tasks.
         hasPendingBackgroundWork: Effect.sync(
           () =>
             pendingWake !== null ||
+            executingTasks ||
             piAsyncRuns.size > 0 ||
             bridgedSubagents.size > 0 ||
             asyncCompletionWakeHolds.size > 0 ||
@@ -5335,7 +5437,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
                     const liveState = yield* request({ type: "get_state" }, 2_000).pipe(
                       Effect.orElseSucceed(() => undefined),
                     );
-                    adoptLiveSessionFile(state, liveState);
+                    yield* adoptLiveSessionFile(state, liveState);
                     if (turn.stopTreeRefs === undefined) {
                       turn.stopTreeRefs = yield* captureTurnTreeRefs(2_000);
                     }
@@ -5883,6 +5985,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
                         nativeThreadRef: providerRef(forkSessionFile),
                         nativeConversationHeadRef: leafId === null ? null : providerRef(leafId),
                       });
+                      yield* bindTaskSession(forkState);
                       rollbackBarrier = null;
                       return piThreadSnapshot(state.providerThread);
                     }),

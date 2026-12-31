@@ -1,3 +1,4 @@
+import { findLatestTaskList } from "@t3tools/client-runtime/task-list";
 import {
   composerRequiresModifier,
   composerShortcutEmpty,
@@ -221,7 +222,6 @@ import {
   derivePhase,
   deriveActiveWorkStartedAt,
   deriveCanInterruptRunningThread,
-  findLatestTaskList,
   isLatestRunSettled,
   type TimelineEntry,
 } from "../session-logic";

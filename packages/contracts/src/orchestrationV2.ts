@@ -1913,6 +1913,8 @@ export const OrchestrationV2PlanArtifact = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2PlanArtifactBaseFields,
     kind: Schema.Literal("todo_list"),
+    /** Owner of a run-independent provider task list. */
+    providerInstanceId: Schema.optional(ProviderInstanceId),
     steps: Schema.Array(OrchestrationV2PlanStep),
     explanation: Schema.optional(Schema.String),
     /** The run that sent the latest update; a later turn can update a list another run wrote. */

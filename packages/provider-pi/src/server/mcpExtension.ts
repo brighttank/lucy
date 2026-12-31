@@ -526,6 +526,26 @@ function bridgeSubagents(pi: ExtensionAPI) {
 export default async function t3McpExtension(pi: ExtensionAPI) {
   const subagentsBridge = env(piMcpConfig.SUBAGENTS_BRIDGE_ENV) === "1";
   if (subagentsBridge) bridgeSubagents(pi);
+  if (env(piMcpConfig.TASKS_BRIDGE_ENV) === "1") {
+    let disconnect: (() => void) | undefined;
+    pi.on("session_start", (_event, ctx) => {
+      disconnect?.();
+      disconnect = pi.events.on("pi-tasks:snapshot", (raw) => {
+        const snapshot = raw as { sessionId?: unknown; sessionFile?: unknown } | null;
+        if (
+          snapshot?.sessionId !== ctx.sessionManager.getSessionId() ||
+          snapshot?.sessionFile !== ctx.sessionManager.getSessionFile()
+        )
+          return;
+        ctx.ui.setStatus(piMcpConfig.TASKS_STATUS, JSON.stringify(raw));
+      });
+      pi.events.emit("pi-tasks:request-snapshot", { version: 1 });
+    });
+    pi.on("session_shutdown", () => {
+      disconnect?.();
+      disconnect = undefined;
+    });
+  }
 
   // RPC has no trust prompt, so Pi skips an untrusted folder's protected resources. Session
   // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,

@@ -1,20 +1,17 @@
-import type { OrchestrationV2PlanStep } from "@t3tools/contracts/orchestrationV2";
 import { CheckIcon, ChevronDownIcon, CircleDotIcon, CircleIcon } from "lucide-react";
-import { msg, useGT, useMessages, type Msg } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
 import { textDirection } from "~/textDirection";
 import { cn } from "../../lib/utils";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
-import { type TaskListPlan } from "../../session-logic";
+import {
+  summarizeTaskList,
+  taskStepStatusLabel,
+  type TaskListPlan,
+} from "@t3tools/client-runtime/task-list";
 import { Button } from "../ui/button";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
-
-const STATUS_LABEL = {
-  pending: msg({ context: "task step that has not started" })`Pending`,
-  running: msg("Running"),
-  completed: msg("Completed"),
-} satisfies Record<OrchestrationV2PlanStep["status"], string | Msg>;
 
 /** The agent's latest task list; collapsed, or in a short card, it keeps only the current step. */
 export function ThreadDetailsTasks({
@@ -27,10 +24,7 @@ export function ThreadDetailsTasks({
   const gt = useGT();
   const m = useMessages();
   const [expanded, setExpanded] = useState(false);
-  const done = plan.steps.filter((step) => step.status === "completed").length;
-  const current =
-    plan.steps.find((step) => step.status === "running") ??
-    plan.steps.find((step) => step.status === "pending");
+  const { done, current } = summarizeTaskList(plan);
   const count = (
     <span
       className={cn(
@@ -127,7 +121,7 @@ export function ThreadDetailsTasks({
                     : "text-muted-foreground",
               )}
             >
-              <span className="sr-only">{m(STATUS_LABEL[step.status])}: </span>
+              <span className="sr-only">{m(taskStepStatusLabel[step.status])}: </span>
               {step.text}
             </span>
             {step.durationMs !== undefined ? (

@@ -75,7 +75,12 @@ export const PiExtendedTargetCapabilities = {
 export const makePiExtendedAdapter = Effect.fn("makePiExtendedAdapter")(function (
   options: PiAdapterOptions,
 ) {
-  return makePiAdapter({ ...options, driver: piExtendedClient.driverKind, subagentsBridge: true });
+  return makePiAdapter({
+    ...options,
+    driver: piExtendedClient.driverKind,
+    subagentsBridge: true,
+    tasksBridge: true,
+  });
 });
 
 export const PiExtendedAdapterDriver = makePiAdapterDriver(

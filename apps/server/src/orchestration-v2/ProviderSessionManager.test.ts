@@ -6,6 +6,8 @@ import type { ThreadToolOverrides, McpServerProjectOverrides } from "@t3tools/co
 import {
   EnvironmentId,
   EventId,
+  NodeId,
+  PlanId,
   ProjectId,
   ThreadId,
   type ProviderSessionId,
@@ -13,6 +15,7 @@ import {
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   type OrchestrationV2AppThread,
+  type OrchestrationV2PlanArtifact,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
@@ -2303,6 +2306,54 @@ it.effect("ProviderSessionManagerV2 interrupts event subscriptions on server shu
 
     yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
   }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 persists and clears a session task list without a run subscriber",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-session-task-list");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        const plan = {
+          kind: "todo_list",
+          id: PlanId.make("plan-session-task-list"),
+          threadId,
+          runId: null,
+          nodeId: NodeId.make("node-session-task-list"),
+          providerInstanceId: modelSelection.instanceId,
+          status: "active",
+          steps: [{ id: "1", text: "Run the check", status: "completed" }],
+        } satisfies OrchestrationV2PlanArtifact;
+        yield* Queue.offer(queue, { type: "plan.updated", driver: runtime.driver, plan });
+        yield* TestClock.adjust(0);
+        assert.deepEqual(yield* projections.getPlan(threadId, plan.id), plan);
+
+        const cleared = { ...plan, steps: [] };
+        yield* Queue.offer(queue, { type: "plan.updated", driver: runtime.driver, plan: cleared });
+        yield* TestClock.adjust(0);
+        assert.deepEqual(yield* projections.getPlan(threadId, plan.id), cleared);
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+    }),
 );
 
 it.effect("ProviderSessionManagerV2 drains subscribers when the provider stops", () =>

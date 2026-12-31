@@ -484,6 +484,10 @@ function sessionScopedArtifactThreadId(
       return event.node.runId === null && event.node.runtimeRequestId !== null
         ? event.node.threadId
         : undefined;
+    case "plan.updated":
+      return event.plan.kind === "todo_list" && event.plan.runId === null
+        ? event.plan.threadId
+        : undefined;
     case "subagent.updated":
       return event.sessionScoped === true ? event.subagent.threadId : undefined;
     case "turn_item.updated":
@@ -3906,6 +3910,7 @@ export const layerWithOptions = (
                         current?.runtime !== entry.runtime ||
                         ((event.type === "provider_thread.updated" ||
                           event.type === "subagent.updated" ||
+                          event.type === "plan.updated" ||
                           (event.type === "turn_item.updated" && event.sessionScoped === true)) &&
                           !current.attachedThreadIds.has(threadId))
                       )

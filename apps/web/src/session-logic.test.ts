@@ -1,3 +1,4 @@
+import { findLatestTaskList } from "@t3tools/client-runtime/task-list";
 import {
   MessageId,
   RuntimeRequestId,
@@ -33,7 +34,6 @@ import {
   deriveTimelineEntriesFromVisibleTurnItemsWithState,
   deriveRevertTurnCountByUserMessageId,
   derivePhase,
-  findLatestTaskList,
   isLatestRunSettled,
   selectMessageImageResources,
   type TimelineEntry,
@@ -1785,6 +1785,25 @@ describe("findLatestTaskList", () => {
 
   it("stops a list its own ended run reported while an unrelated run works", () => {
     expect(withLaterRun(runId)).toEqual(["completed", "pending", "pending"]);
+  });
+
+  it("keeps a session list running after settlement and hides it when cleared", () => {
+    const ended = withRun("completed");
+    const sessionList = {
+      ...ended.plans[0]!,
+      id: PlanId.make("session-task-list"),
+      runId: null,
+      providerInstanceId: ended.thread.modelSelection.instanceId,
+    };
+    expect(findLatestTaskList({ ...ended, plans: [...ended.plans, sessionList] })).toBe(
+      sessionList,
+    );
+    expect(
+      findLatestTaskList({
+        ...ended,
+        plans: [...ended.plans, { ...sessionList, steps: [] }],
+      }),
+    ).toBeNull();
   });
 
   it("keeps a list from an older server live while any run is active", () => {

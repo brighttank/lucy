@@ -78,6 +78,7 @@ import {
   PI_T3_PREPARED_COMPACTION_COMMAND,
   PI_T3_SERVICE_TIER_COMMAND,
   PI_T3_SUBAGENTS_STATUS,
+  PI_T3_TASKS_STATUS,
 } from "./mcpExtensionSource.ts";
 import { makePiRpcConnection, PiRpcTimeoutError } from "./rpc.ts";
 
@@ -1823,6 +1824,102 @@ describe("PiAdapter", () => {
         status: "failed",
         result: toolError,
       });
+    }),
+  );
+
+  piTest(
+    "projects Pi Extended task snapshots independently of the parent turn",
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi();
+      const adapter = yield* makePiExtendedAdapter({
+        instanceId: PI_INSTANCE_ID,
+        settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+        environment: {},
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner));
+      const harness = yield* AdapterHarness.open(adapter, {
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: sel("default"),
+        runtimePolicy: BASE_POLICY,
+      });
+      const session = recordedIdleState(FAKE_SESSION_FILE);
+      const emitSnapshot = (
+        tasks: ReadonlyArray<{ id: string; subject: string; status: string }>,
+        overrides: Record<string, unknown> = {},
+      ) =>
+        fake.emit(
+          pi.status(
+            PI_T3_TASKS_STATUS,
+            JSON.stringify({
+              version: 1,
+              sessionId: session.sessionId,
+              sessionFile: session.sessionFile,
+              executing: false,
+              tasks,
+              ...overrides,
+            }),
+          ),
+        );
+
+      const running = { id: "1", subject: "Inspect the project", status: "in_progress" };
+      yield* emitSnapshot([running], { version: 2 });
+      yield* emitSnapshot([running], { sessionId: "another-session" });
+      const thread = yield* harness.ensureThread();
+      assert.isFalse(harness.session.providerSession.capabilities?.planning.emitsTodoList);
+      assert.isEmpty(harness.eventsOf("plan.updated"));
+
+      const pending = { id: "2", subject: "Review the result", status: "pending" };
+      const turn = yield* beginTurn(thread, fake);
+      yield* emitSnapshot([running, pending], { executing: true });
+      const { plan: initial } = yield* harness.awaitEventOf("plan.updated");
+      assert(initial.kind === "todo_list");
+      assert.deepEqual(
+        initial.steps.map((step) => step.status),
+        ["running", "pending"],
+      );
+      assert.isNull(initial.runId);
+      assert.isTrue(harness.session.providerSession.capabilities?.planning.emitsTodoList);
+      assert.isTrue(yield* harness.session.hasPendingBackgroundWork!);
+
+      yield* emitSnapshot([running, pending], { executing: true });
+      yield* fake.emitAll(pi.agentEnd(), pi.settled());
+      yield* turn.awaitTerminal();
+      assert.lengthOf(harness.eventsOf("plan.updated"), 1);
+
+      yield* emitSnapshot([{ ...running, status: "completed" }]);
+      const { plan: completed } = yield* harness.awaitEventOf(
+        "plan.updated",
+        ({ plan }) => plan.kind === "todo_list" && plan.steps[0]?.status === "completed",
+      );
+      assert(completed.kind === "todo_list");
+      assert.equal(completed.id, initial.id);
+      assert.equal(completed.steps[0]?.id, initial.steps[0]?.id);
+      assert.lengthOf(completed.steps, 1);
+      assert.isFalse(yield* harness.session.hasPendingBackgroundWork!);
+
+      yield* emitSnapshot([]);
+      const { plan: cleared } = yield* harness.awaitEventOf(
+        "plan.updated",
+        ({ plan }) => plan.kind === "todo_list" && plan.steps.length === 0,
+      );
+      assert.equal(cleared.id, initial.id);
+
+      const otherThread = yield* harness.ensureThread({ threadId: ThreadId.make("other-thread") });
+      assert.isFalse(harness.session.providerSession.capabilities?.planning.emitsTodoList);
+      yield* emitSnapshot([running]);
+      const otherFile = otherThread.currentProviderThread().nativeThreadRef?.nativeId;
+      yield* emitSnapshot([pending], { sessionFile: otherFile });
+      const { plan: other } = yield* harness.awaitEventOf(
+        "plan.updated",
+        ({ plan }) => plan.threadId === "other-thread",
+      );
+      assert(other.kind === "todo_list");
+      assert.notEqual(other.id, initial.id);
+      assert.deepEqual(
+        other.steps.map((step) => step.text),
+        [pending.subject],
+      );
+      assert.lengthOf(harness.eventsOf("plan.updated"), 4);
     }),
   );
 
